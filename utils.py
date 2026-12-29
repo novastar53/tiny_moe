@@ -13,6 +13,7 @@ import optax
 import orbax.checkpoint as ocp
 
 from config import Config
+from modules.rope import calc_rope_omega_llama
 from tiny_moe import Tiny_MoE
 
 
@@ -20,6 +21,24 @@ def append_to_csv(file_path, row):
     with open(file_path, mode="a", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(row)
+
+
+def append_routing_metrics(path, step: int, metrics: dict) -> None:
+    """Write one row per layer from the sampled training batch."""
+    requested, accepted = metrics["requested"], metrics["accepted"]
+    fields = ("overflow", "unrouted", "entropy", "top_k_mass")
+    with path.open("a", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        if output.tell() == 0:
+            columns = [
+                f"{name}_{i}"
+                for name in ("requested", "accepted")
+                for i in range(requested.shape[1])
+            ]
+            writer.writerow(["step", "layer", *fields, *columns])
+        for i in range(len(requested)):
+            values = [metrics[field][i] for field in fields]
+            writer.writerow([step, i, *values, *requested[i], *accepted[i]])
 
 
 def generate_readable_code():
@@ -60,7 +79,12 @@ def _from_checkpoint(
     checkpointer = ocp.StandardCheckpointer()
     other_state = checkpointer.restore(fpath, target=other_state)
     model = nnx.merge(graphdef, rngstate, other_state)
+    # Legacy model snapshots may contain angles already rounded to BF16.
+    angles = calc_rope_omega_llama(
+        config.n_embed // config.n_head, config.block_size, config.rope_theta
+    )
     for i in range(len(model.h)):
+        model.h[i].attn.rope_omega.value = angles
         if hasattr(model.h[i], "moe"):
             # model.h[i].moe.gate_noise_rngstream = rngs["gate_noise"].fork()
             model.h[i].moe.gate_noise_rngstream = (
@@ -135,7 +159,7 @@ def load_optimizer_state(model, optimizer, run_dirname, output_dir, step):
     graphdef, state = nnx.split(optimizer)
     state = cp.restore(
         output_dir
-        / optimizer.model.config.name
+        / model.config.name
         / "optimizer_checkpoints"
         / run_dirname
         / f"step-{step}",
@@ -163,50 +187,60 @@ def count_params(m: nnx.Module, layer_type: str | None = None) -> int:
     return total_params
 
 
-@jax.remat
-def _softcap(logits, cap):
-    """Softcap logits - remat avoids storing tanh output for backward."""
-    return cap * jnp.tanh(logits / cap)
+def token_loss(inputs, targets, cap: float, *, project=None):
+    """Compute FP32 cross-entropy from logits or a chunked projection of features."""
+
+    @jax.checkpoint
+    def chunk_loss(chunk):
+        features, labels = chunk
+        scores = features if project is None else project(features)
+        scores = scores.astype(jnp.float32)
+        if cap > 0:
+            scores = cap * jnp.tanh(scores / cap)
+        return optax.softmax_cross_entropy_with_integer_labels(scores, labels).mean()
+
+    # Chunk along time, preserving the leading data-parallel batch dimension.
+    batch, length, channels = inputs.shape
+    width = 128
+    if length <= width:
+        return chunk_loss((inputs, targets))
+    end = length - length % width
+    chunks = inputs[:, :end].reshape(batch, -1, width, channels).swapaxes(0, 1)
+    labels = targets[:, :end].reshape(batch, -1, width).swapaxes(0, 1)
+    mean = jax.lax.map(chunk_loss, (chunks, labels)).mean()
+    if end == length:
+        return mean
+    tail = chunk_loss((inputs[:, end:], targets[:, end:]))
+    return (end * mean + (length - end) * tail) / length
 
 
-def loss_fn(model, x, y):
-    logits, load_balance_loss, z_loss = model(x)
-    # Apply softcap to prevent logit explosion
-    if model.config.logit_softcap > 0:
-        logits = _softcap(logits, model.config.logit_softcap)
-    logits_loss = optax.softmax_cross_entropy_with_integer_labels(logits, y).mean()
+def loss_fn(model, x, y, *, return_routing=False):
+    hidden, balance, z_loss, *routing = model.hidden_states(
+        x, return_routing=return_routing
+    )
+    ce = token_loss(hidden, y, model.config.logit_softcap, project=model.embedding.attend)
     loss = (
-        logits_loss
-        + model.config.aux_loss_coeff * load_balance_loss
+        ce
+        + model.config.load_balance_loss_coeff * balance
         + model.config.z_loss_coeff * z_loss
     )
-    return loss, (logits_loss, load_balance_loss, z_loss)
+    return loss, (ce, balance, z_loss, *routing)
 
 
-@nnx.jit(donate_argnums=(2, 3))
-def step_fn(model: nnx.Module, optimizer: nnx.Optimizer, x, y):
-    (loss, (logits_loss, load_balance_loss, z_loss)), grads = nnx.value_and_grad(
-        loss_fn, has_aux=True
-    )(model, x, y)
+@nnx.jit(donate_argnums=(2, 3), static_argnames=("return_routing",))
+def step_fn(model: nnx.Module, optimizer: nnx.Optimizer, x, y, *, return_routing=False):
+    def objective(m):
+        return loss_fn(m, x, y, return_routing=return_routing)
+
+    (loss, aux), grads = nnx.value_and_grad(objective, has_aux=True)(model)
     optimizer.update(model, grads)
-    return loss, logits_loss, load_balance_loss, z_loss
+    return loss, *aux
 
 
 @nnx.jit
 def compute_val_loss(model, x, y):
-    """Compute loss without computing gradients."""
-    logits, load_balance_loss, z_loss = model(x)
-    # Apply softcap to prevent logit explosion
-    if model.config.logit_softcap > 0:
-        cap = model.config.logit_softcap
-        logits = cap * jnp.tanh(logits / cap)
-    logits_loss = optax.softmax_cross_entropy_with_integer_labels(logits, y).mean()
-    loss = (
-        logits_loss
-        + model.config.aux_loss_coeff * load_balance_loss
-        + model.config.z_loss_coeff * z_loss
-    )
-    return loss, logits_loss
+    loss, (ce, _, _) = loss_fn(model, x, y)
+    return loss, ce
 
 
 def run_validation(model, val_dataloader, data_sharding, num_batches: int = 50):
@@ -238,6 +272,35 @@ def run_validation(model, val_dataloader, data_sharding, num_batches: int = 50):
     # Re-enable training mode
     model.train(add_noise=False, load_balance_loss=True, z_loss=True)
     return total_loss / num_batches, total_logits_loss / num_batches
+
+
+def training_transform(
+    model: nnx.Module,
+    *,
+    max_lr: float,
+    warmup_steps: int,
+    max_grad_norm: float = 1.0,
+    adam_b1: float = 0.9,
+    adam_b2: float = 0.95,
+    weight_decay: float = 0.1,
+) -> tuple[optax.GradientTransformation, int]:
+    """Share the clipping, decay mask and AdamW schedule across training runs."""
+    params = nnx.state(model, nnx.Param)
+    mask = jax.tree.map(
+        lambda x: len(x.value.shape) > 1, params, is_leaf=lambda n: isinstance(n, nnx.Param)
+    )
+    tx = optax.chain(
+        optax.clip_by_global_norm(max_grad_norm),
+        optax.adamw(
+            lambda step: inverse_sqrt_schedule(step, max_lr, warmup_steps),
+            b1=adam_b1,
+            b2=adam_b2,
+            weight_decay=weight_decay,
+            mask=mask,
+        ),
+    )
+    sizes = jax.tree.map(lambda decay, p: p.size if decay else 0, mask, params)
+    return tx, sum(jax.tree.leaves(sizes))
 
 
 def inverse_sqrt_schedule(step, max_lr, warmup_steps):

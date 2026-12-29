@@ -1,16 +1,17 @@
+import logging
 import os
+from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import List
-from abc import ABC, abstractmethod
 
 import jax.numpy as jnp
 import numpy as np
 
 import tiktoken
 
-from logging_config import setup_logging
-
-logger = setup_logging()
+logger = logging.getLogger(__name__)
 
 # Magic number for modded-nanogpt .bin format
 BIN_MAGIC_NUMBER = 20240520
@@ -63,6 +64,40 @@ start pos:      {start_shard_pos}
 ------------------------"""
             )
 
+    def cursor(self) -> dict:
+        return {
+            "source": getattr(self, "hf_repo", None),
+            "label": self.label,
+            "shard": self.cur_shard,
+            "filename": self.shards[self.cur_shard],
+            "shards": len(self.shards),
+            "position": self.shard_pos,
+        }
+
+    def restore_cursor(self, cursor: dict) -> None:
+        index, position = cursor["shard"], cursor["position"]
+        if not 0 <= index < len(self.shards):
+            raise ValueError("Invalid checkpoint shard")
+        expected = self.cursor() | {
+            "shard": index,
+            "filename": self.shards[index],
+            "position": position,
+        }
+        if cursor != expected:
+            raise ValueError("Checkpoint dataset mismatch")
+        saved = self.cur_shard, self.shard, self.shard_size
+        try:
+            if index != self.cur_shard:
+                self.cur_shard = index
+                self.shard = self._load_shard()
+                self.shard_size = len(self.shard)
+            if not 0 <= position < self.shard_size:
+                raise ValueError("Invalid checkpoint offset")
+        except Exception:
+            self.cur_shard, self.shard, self.shard_size = saved
+            raise
+        self.shard_pos = position
+
     def __len__(self):
         return len(self.shards) * self.shard_size
 
@@ -75,26 +110,27 @@ start pos:      {start_shard_pos}
             buf[:] = self.shard[self.shard_pos : self.shard_pos + buf_size]
             self.shard_pos += buf_size
         else:
-            # fill the remaining shard
-            buf_prefix = self.shard_size - self.shard_pos
-            buf[:buf_prefix] = self.shard[self.shard_pos :]
-            buf_pos = buf_prefix
-
-            # load the next shard
-            self.cur_shard += 1
-            self.shard = self._load_shard()
-            self.shard_pos = 0
-
-            # fill full shards
-            while buf_pos + self.shard_size <= buf_size:
-                buf[buf_pos : buf_pos + self.shard_size] = self.shard
-                buf_pos += self.shard_size
-                self.cur_shard += 1
-                self.shard = self._load_shard()
-
-            # final partial shard
-            self.shard_pos = buf_size - buf_pos
-            buf[buf_pos:] = self.shard[: self.shard_pos]
+            # Roll back the entire batch if a later shard fails to load.
+            saved = self.cur_shard, self.shard_pos, self.shard, self.shard_size
+            try:
+                pos = 0
+                while pos < buf_size:
+                    if not self.shard_size or not 0 <= self.shard_pos <= self.shard_size:
+                        raise ValueError("Empty shard or invalid token offset")
+                    count = min(self.shard_size - self.shard_pos, buf_size - pos)
+                    buf[pos : pos + count] = self.shard[
+                        self.shard_pos : self.shard_pos + count
+                    ]
+                    pos += count
+                    self.shard_pos += count
+                    if self.shard_pos == self.shard_size:
+                        self.cur_shard += 1
+                        self.shard = self._load_shard()
+                        self.shard_size = len(self.shard)
+                        self.shard_pos = 0
+            except Exception:
+                self.cur_shard, self.shard_pos, self.shard, self.shard_size = saved
+                raise
 
         X = buf[:-1].reshape((self.D, self.B, self.T))
         Y = buf[1:].reshape((self.D, self.B, self.T))
@@ -306,9 +342,14 @@ def load_bin_shard(filepath: str | Path) -> np.ndarray:
     filepath = Path(filepath)
     with open(filepath, "rb") as f:
         header = np.frombuffer(f.read(BIN_HEADER_SIZE * 4), dtype=np.int32)
-        assert header[0] == BIN_MAGIC_NUMBER, f"Invalid magic number: {header[0]}"
+        if len(header) != BIN_HEADER_SIZE or header[0] != BIN_MAGIC_NUMBER:
+            raise ValueError(f"Invalid shard header in {filepath}")
         num_tokens = int(header[2])
-        tokens = np.frombuffer(f.read(num_tokens * 2), dtype=np.uint16)
+        if num_tokens <= 0 or os.fstat(f.fileno()).st_size != f.tell() + 2 * num_tokens:
+            raise ValueError(f"Invalid shard length in {filepath}")
+        tokens = np.fromfile(f, dtype=np.uint16, count=num_tokens)
+        if len(tokens) != num_tokens:
+            raise ValueError(f"Incomplete shard read from {filepath}")
     return tokens
 
 
@@ -347,6 +388,8 @@ class HuggingfaceDataLoader(BaseDataLoader):
         """
         self.dirpath = Path(dirpath)
         self.dirpath.mkdir(parents=True, exist_ok=True)
+        self._pool = None
+        self._pending = None
         self.hf_repo = hf_repo
         self.num_train_shards = num_train_shards
         self.download = download
@@ -395,13 +438,47 @@ class HuggingfaceDataLoader(BaseDataLoader):
 
         return local_path
 
-    def _load_shard(self) -> np.ndarray:
-        """Load current shard, wrapping around if needed."""
-        if self.cur_shard >= len(self.shards):
-            self.cur_shard = 0
+    @contextmanager
+    def prefetch(self, *, enabled: bool = True):
+        """Keep one shard ahead. Only the training thread advances the cursor."""
+        if self._pool is not None:
+            raise RuntimeError("Shard prefetch is already active")
+        if not enabled or len(self.shards) < 2:
+            yield
+            return
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fineweb") as pool:
+            self._pool = pool
+            try:
+                self._schedule_next()
+                yield
+            finally:
+                if self._pending is not None:
+                    self._pending[1].cancel()
+                    self._pending = None
+                self._pool = None
 
-        shard_name = self.shards[self.cur_shard]
-        shard_path = self._get_shard_path(shard_name)
-        tokens = load_bin_shard(shard_path)
+    def _read_shard(self, name: str) -> np.ndarray:
+        return load_bin_shard(self._get_shard_path(name))
+
+    def _schedule_next(self):
+        name = self.shards[(self.cur_shard + 1) % len(self.shards)]
+        self._pending = (name, self._pool.submit(self._read_shard, name))
+
+    def _load_shard(self) -> np.ndarray:
+        self.cur_shard %= len(self.shards)
+        name = self.shards[self.cur_shard]
+        if self._pool is None:
+            tokens = self._read_shard(name)
+        else:
+            pending, self._pending = self._pending, None
+            if pending is not None and pending[0] == name:
+                tokens = pending[1].result()
+            else:
+                # A cursor restore may jump past a speculative read. Serialize
+                # the replacement on the same worker to avoid racing downloads.
+                if pending is not None:
+                    pending[1].cancel()
+                tokens = self._pool.submit(self._read_shard, name).result()
+            self._schedule_next()
         self.shard_size = len(tokens)
         return tokens

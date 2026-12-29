@@ -4,8 +4,6 @@ import jax
 import jax.numpy as jnp
 import flax.nnx as nnx
 
-from flash_attn_jax import flash_mha
-
 from .rope import calc_rope_omega_llama, apply_rope
 
 
@@ -75,7 +73,6 @@ class Attention(nnx.Module):
                 config.n_embed // config.n_head,
                 config.block_size,
                 config.rope_theta,
-                config.dtype,
             ),
         )
 
@@ -91,11 +88,17 @@ class Attention(nnx.Module):
         k = k.reshape(B, T, nKV, C // nH)
         v = v.reshape(B, T, nKV, C // nH)
 
-        if layer_idx == 0 and v1 is None:
-            v1 = v  
+        mode = self.config.value_residual_mode
+        if mode == "none":
+            v1 = None
+        elif layer_idx == 0 and v1 is None:
+            v1 = v
         elif v1 is not None and value_lambda is not None and layer_idx > 0:
-            value_lambda = jnp.asarray(value_lambda, dtype=v.dtype)
-            v = v + (1 - value_lambda) * v1
+            weight = jnp.asarray(value_lambda, dtype=v.dtype)
+            if mode == "interpolate":
+                weight = jnp.clip(weight, 0, 1)
+                v = weight * v
+            v = v + (1 - weight) * v1
 
         q = apply_rope(q, self.rope_omega)
         k = apply_rope(k, self.rope_omega)
@@ -117,6 +120,8 @@ class Attention(nnx.Module):
                     implementation=implementation,
                 )
             case "flash_attn_jax":
+                from flash_attn_jax import flash_mha
+
                 head_dim = C // nH
                 y = flash_mha(
                     q,

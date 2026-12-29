@@ -1,13 +1,52 @@
+from functools import partial
+
 import jax
 from flax.nnx.nn import dtypes
 import jax.numpy as jnp
 import flax.nnx as nnx
 
 
+@partial(jax.custom_vjp, nondiff_argnums=(1, 2))
+def _exchange(x, axis, spec):
+    """Swap batch and expert partitions without widening BF16 collectives."""
+    # XLA can promote floating-point all-to-all to FP32. Transport the exact bits.
+    bits = jax.lax.bitcast_convert_type(x, jnp.uint16)
+    bits = jax.lax.with_sharding_constraint(bits, spec)
+    bits = jax.lax.with_sharding_constraint(bits.swapaxes(0, axis), spec)
+    return jax.lax.bitcast_convert_type(bits, jnp.bfloat16)
+
+
+def _exchange_fwd(x, axis, spec):
+    return _exchange(x, axis, spec), ()
+
+
+def _exchange_bwd(axis, spec, residual, dy):
+    # The transpose of this permutation is the same swap in reverse.
+    return (_exchange(dy, axis, spec),)
+
+
+_exchange.defvjp(_exchange_fwd, _exchange_bwd)
+
+
+def _expert_mlp(x, w_fc, w_gate, w_proj, b_fc, b_gate, b_proj):
+    g = jnp.einsum("enc,ech->enh", x, w_gate)
+    h = jnp.einsum("enc,ech->enh", x, w_fc)
+    if b_gate is not None:
+        g = g + b_gate
+        h = h + b_fc
+    h = jax.nn.relu(g) ** 2 * h
+    o = jnp.einsum("enh,ehc->enc", h, w_proj)
+    return o if b_proj is None else o + b_proj
+
+
+_remat_expert_mlp = jax.checkpoint(_expert_mlp)
+
+
 class MoE(nnx.Module):
     def __init__(self, config, rngs: nnx.Rngs):
         self.config = config
         self.add_noise = False
+        self.remat_experts = False
         self.load_balance_loss = False
         self.z_loss = False
         self.gate_noise_rngstream = rngs.gate_noise
@@ -19,8 +58,8 @@ class MoE(nnx.Module):
                 nnx.initializers.normal(stddev=0.02), (None,)
             ),
             bias_init=nnx.with_partitioning(nnx.initializers.zeros, sharding=(None,)),
-            use_bias=True, ## Always use bias for router gate
-            dtype=config.dtype,
+            use_bias=True,  ## Always use bias for router gate
+            dtype=jnp.float32,
             rngs=rngs,
         )
 
@@ -78,65 +117,59 @@ class MoE(nnx.Module):
             )
 
     def _apply_experts(self, x):
+        weights = (self.w_fc.value, self.w_gate.value, self.w_proj.value)
+        biases = (None, None, None)
         if self.config.moe_bias:
-            (x, w_fc, w_gate, w_proj, b_fc, b_gate, b_proj) = dtypes.promote_dtype(
-                (
-                    x,
-                    self.w_fc.value,
-                    self.w_gate.value,
-                    self.w_proj.value,
-                    self.b_fc,
-                    self.b_gate,
-                    self.b_proj,
-                ),
-                dtype=self.config.dtype,
-            )
-        else:
-            (x, w_fc, w_gate, w_proj) = dtypes.promote_dtype(
-                (
-                    x,
-                    self.w_fc.value,
-                    self.w_gate.value,
-                    self.w_proj.value,
-                ),
-                dtype=self.config.dtype,
-            )
-        x = jax.lax.with_sharding_constraint(x, self.config.expert_partition_spec)
-        g = jnp.einsum("enc,ech->enh", x, w_gate)
-        h = jnp.einsum("enc,ech->enh", x, w_fc)
-        if self.config.moe_bias:
-            g = g + b_gate
-            h = h + b_fc
-        h = (jax.nn.relu(g)**2) * h
-        o = jnp.einsum("enh,ehc->enc", h, w_proj)
-        if self.config.moe_bias:
-            o = o + b_proj
-        o = jax.lax.with_sharding_constraint(o, self.config.expert_partition_spec)
-        return o
+            biases = (self.b_fc.value, self.b_gate.value, self.b_proj.value)
+        args = dtypes.promote_dtype((x, *weights, *biases), dtype=self.config.dtype)
+        mlp = _remat_expert_mlp if self.remat_experts else _expert_mlp
+        return jax.lax.with_sharding_constraint(
+            mlp(*args), self.config.expert_partition_spec
+        )
 
-    def assign_per_batch_experts(self, x, gate_probs, expert_cap):
-        _, C = x.shape
+    def _swap_partitions(self, x, axis):
+        spec = self.config.expert_partition_spec
+        # CPU XLA widens these exchanges. Leave native GPU BF16 lowering intact.
+        if (
+            x.dtype == jnp.bfloat16
+            and jax.default_backend() == "cpu"
+            and jax.device_count() > 1
+        ):
+            return _exchange(x, axis, spec)
+        x = jax.lax.with_sharding_constraint(x, spec)
+        return jax.lax.with_sharding_constraint(x.swapaxes(0, axis), spec)
+
+    def expert_capacity(self, length: int) -> int:
+        capacity = int(
+            self.config.expert_load_factor
+            * self.config.expert_top_k
+            * max(1, length / self.config.n_experts)
+        )
+        if capacity < 1:
+            raise ValueError("Expert capacity must be at least one")
+        return capacity
+
+    def route(self, gate_probs):
         top_k_probs, expert_indices = jax.lax.top_k(
             gate_probs, self.config.expert_top_k
         )  # T, K
-        expert_indices = expert_indices.swapaxes(0, 1).ravel()
-        expert_one_hot = jax.nn.one_hot(
-            expert_indices, self.config.n_experts, dtype=jnp.int32
-        )
-        expert_positions = jnp.cumsum(expert_one_hot, axis=0) * expert_one_hot
-        expert_positions = expert_positions.reshape(
-            self.config.expert_top_k, -1, self.config.n_experts
-        )
-        expert_positions = expert_positions.swapaxes(0, 1)
-        expert_positions = jnp.max(expert_positions, axis=-1) - 1
-        expert_indices = expert_indices.reshape(self.config.expert_top_k, -1).swapaxes(
-            0, 1
-        )
+        # Process all choices for each token before moving to the next token.
+        # Ranking all first choices first would let future tokens consume capacity.
+        flat_indices = expert_indices.ravel()
+        one_hot = jax.nn.one_hot(flat_indices, self.config.n_experts, dtype=jnp.int32)
+        counts = jnp.cumsum(one_hot, axis=0)
+        positions = jnp.sum(counts * one_hot, axis=-1) - 1
+        expert_positions = positions.reshape(expert_indices.shape)
 
-        zeros = jnp.zeros((self.config.n_experts, expert_cap, C))
-        x = jnp.repeat(x, self.config.expert_top_k, axis=0)
-        expert_inputs = zeros.at[expert_indices.ravel(), expert_positions.ravel()].set(
-            x
+        return top_k_probs, expert_positions, expert_indices
+
+    def assign_per_batch_experts(self, x, gate_probs, expert_cap):
+        top_k_probs, expert_positions, expert_indices = self.route(gate_probs)
+        slots = jnp.zeros(
+            (self.config.n_experts, expert_cap, x.shape[-1]), dtype=x.dtype
+        )
+        expert_inputs = slots.at[expert_indices.ravel(), expert_positions.ravel()].set(
+            jnp.repeat(x, self.config.expert_top_k, axis=0), mode="drop"
         )
 
         return top_k_probs, expert_positions, expert_indices, expert_inputs
@@ -144,39 +177,32 @@ class MoE(nnx.Module):
     def _collect_outputs(
         self, expert_outputs, expert_indices, expert_positions, top_k_probs
     ):
-        expert_outputs = expert_outputs[expert_indices, expert_positions]
-        expert_outputs = jnp.sum(top_k_probs[..., None] * expert_outputs, axis=1)
-        return expert_outputs
+        # Match dropped writes with zero reads, including in the backward pass.
+        selected = expert_outputs.at[expert_indices, expert_positions].get(
+            mode="fill", fill_value=0
+        )
+        return jnp.sum(top_k_probs[..., None] * selected, axis=1).astype(selected.dtype)
 
-    def __call__(self, x):
+    def __call__(self, x, *, return_routing=False):
         B, T, C = x.shape
         output = {}
         g = self.router_gate(x)
         if self.z_loss:
-            z_loss = jnp.sum(jnp.square(jnp.log(jnp.sum(jnp.exp(g), axis=-1)))) / (
-                B * T
-            )
-            output["z_loss"] = z_loss
+            output["z_loss"] = jnp.mean(jax.nn.logsumexp(g, axis=-1) ** 2)
         if self.add_noise:
             noise = jax.random.uniform(
                 self.gate_noise_rngstream(),
                 g.shape,
-                self.config.dtype,
+                g.dtype,
                 1 - 1e-2,
                 1 + 1e-2,
             )
             g *= noise
         gate_probs = jax.nn.softmax(g)
-        expert_cap_per_batch = int(
-            self.config.expert_load_factor
-            * self.config.expert_top_k
-            * max(1, T / self.config.n_experts)
-        )
+        expert_cap_per_batch = self.expert_capacity(T)
         (top_k_probs, expert_positions, expert_indices, expert_inputs) = jax.vmap(
             lambda x, p: self.assign_per_batch_experts(x, p, expert_cap_per_batch)
-        )(
-            x, gate_probs
-        )  # B, n_experts, expert_cap, C
+        )(x, gate_probs)  # B, n_experts, expert_cap, C
 
         top_k_probs = jax.lax.with_sharding_constraint(
             top_k_probs, self.config.expert_partition_spec
@@ -191,57 +217,21 @@ class MoE(nnx.Module):
             expert_inputs, self.config.expert_partition_spec
         )  # B, n_experts, expert_cap, C
 
-        if B % self.config.n_experts == 0:
-            expert_inputs = expert_inputs.reshape(
-                self.config.n_experts,
-                -1,
-                self.config.n_experts,
-                expert_cap_per_batch,
-                C,
-            )  # n_experts, batch_per_expert, n_experts, expert_cap, C
-            expert_inputs = jnp.swapaxes(
-                expert_inputs, 0, 2
-            )  # n_experts, batch_per_expert, n_experts, expert_cap, C
+        # For divisible batches the two swaps use equal-sized outer axes.
+        E = self.config.n_experts
+        shape = expert_inputs.shape
+        if B % E == 0:
+            layout = (E, B // E, E, expert_cap_per_batch, C)
+            axis = 2
         else:
-            expert_inputs = jnp.swapaxes(
-                expert_inputs, 0, 1
-            )  # n_experts, B, expert_cap, C
-
-        expert_inputs = expert_inputs.reshape(-1, C)  # n_experts * B * expert_cap, C
-        expert_inputs = jax.lax.with_sharding_constraint(
-            expert_inputs, self.config.expert_partition_spec
+            layout = shape
+            axis = 1
+        dispatched = self._swap_partitions(expert_inputs.reshape(layout), axis)
+        results = self._apply_experts(
+            dispatched.reshape(E, B * expert_cap_per_batch, C)
         )
-        expert_inputs = expert_inputs.reshape(
-            self.config.n_experts, B * expert_cap_per_batch, C
-        )  # n_experts, B * expert_cap, C
-
-        expert_outputs = self._apply_experts(expert_inputs)
-
-        if B % self.config.n_experts == 0:
-            expert_outputs = expert_outputs.reshape(
-                self.config.n_experts,
-                -1,
-                self.config.n_experts,
-                expert_cap_per_batch,
-                C,
-            )  # n_experts, batch_per_expert, n_experts, expert_cap, C
-            expert_outputs = jnp.swapaxes(
-                expert_outputs, 0, 2
-            )  # n_experts, batch_per_expert, n_experts, expert_cap, C
-            expert_outputs = expert_outputs.reshape(
-                B, self.config.n_experts, expert_cap_per_batch, C
-            )  # B, n_experts, expert_cap, C
-        else:
-            expert_outputs = expert_outputs.reshape(
-                self.config.n_experts, B, expert_cap_per_batch, C
-            )  # n_experts, B, expert_cap, C
-            expert_outputs = jnp.swapaxes(
-                expert_outputs, 0, 1
-            )  # B, n_experts, expert_cap, C
-
-        expert_outputs = jax.lax.with_sharding_constraint(
-            expert_outputs, self.config.expert_partition_spec
-        )
+        expert_outputs = self._swap_partitions(results.reshape(dispatched.shape), axis)
+        expert_outputs = expert_outputs.reshape(shape)
 
         y = jax.vmap(lambda eo, ei, ep, topk: self._collect_outputs(eo, ei, ep, topk))(
             expert_outputs, expert_indices, expert_positions, top_k_probs
@@ -250,15 +240,28 @@ class MoE(nnx.Module):
         y = jax.lax.with_sharding_constraint(y, self.config.expert_partition_spec)
         output["y"] = y
 
-        if self.load_balance_loss is True:
-            frac_tokens = jnp.bincount(
-                expert_indices.flatten(), length=self.config.n_experts
-            ) / (2 * B * T)
-            frac_router_probs = jnp.sum(gate_probs, axis=(0, 1)) / (B * T)
-            load_balance_loss = (
-                jnp.sum(frac_tokens * frac_router_probs) * self.config.n_experts
+        if self.load_balance_loss or return_routing:
+            requested = jnp.bincount(expert_indices.ravel(), length=E)
+        if self.load_balance_loss:
+            fraction = requested / expert_indices.size
+            output["load_balance_loss"] = E * jnp.sum(
+                fraction * gate_probs.mean(axis=(0, 1))
             )
-            output["load_balance_loss"] = load_balance_loss
+        if return_routing:
+            valid = expert_positions < expert_cap_per_batch
+            accepted = jnp.bincount(
+                expert_indices.ravel(),
+                weights=valid.ravel().astype(jnp.int32),
+                length=E,
+            )
+            output["routing"] = {
+                "requested": requested,
+                "accepted": accepted,
+                "overflow": 1.0 - valid.mean(),
+                "unrouted": (~valid.any(axis=-1)).mean(),
+                "entropy": jax.scipy.special.entr(gate_probs).sum(axis=-1).mean(),
+                "top_k_mass": top_k_probs.sum(axis=-1).mean(),
+            }
 
         return output
 

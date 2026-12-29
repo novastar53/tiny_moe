@@ -6,15 +6,12 @@ def calc_rope_omega_llama(
     n_dim: int,
     block_size: int,
     rope_base_freq: float,
-    dtype: jnp.dtype = jnp.float32,
 ) -> jax.Array:
-    pow = jnp.arange(0, n_dim, 2, dtype=dtype)
-    omega = rope_base_freq ** (pow / n_dim)
-    omega = jnp.concat([omega, omega], axis=0)
-    pos = jnp.arange(0, block_size, dtype=dtype)
-    pos = jnp.expand_dims(pos, axis=1)
-    omega = omega * pos
-    return omega
+    # BF16 cannot distinguish consecutive positions beyond 256.
+    powers = jnp.arange(0, n_dim, 2, dtype=jnp.float32) / n_dim
+    freqs = rope_base_freq**powers
+    pos = jnp.arange(block_size, dtype=jnp.float32)
+    return pos[:, None] * jnp.concatenate([freqs, freqs])
 
 
 def rotate_half(x):
@@ -25,8 +22,8 @@ def rotate_half(x):
 def apply_rope(v, omega, offset=0):
     v = v.swapaxes(1, 2)
     omega = omega[offset : offset + v.shape[-2], :]
-    a = v * jnp.cos(omega)
-    b = rotate_half(v) * jnp.sin(omega)
+    a = v * jnp.cos(omega).astype(v.dtype)
+    b = rotate_half(v) * jnp.sin(omega).astype(v.dtype)
     y = a + b
     y = y.swapaxes(1, 2)
     return y

@@ -3,11 +3,8 @@
 # Let's Train Tiny MoE
 # Author: Vikram Pawar (pvikram035 [at] gmail [dot] com)
 
-import os
-
-#os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
-
-import sys
+import argparse
+import signal
 import time
 from datetime import datetime
 from pathlib import Path
@@ -25,21 +22,48 @@ import flax.nnx as nnx
 import optax
 
 from logging_config import setup_logging
-from tiny_moe import Config
+from config import ABLATIONS, Config
+from training_checkpoint import new_checkpoints, restore_training, save_training
 from dataloader import BlendedCloudDataLoader, DataLoader, HuggingfaceDataLoader
 from utils import (
     generate_readable_code,
     count_params,
     create_sharded_model,
-    save_checkpoint,
-    save_optimizer_state,
     step_fn,
+    training_transform,
     append_to_csv,
+    append_routing_metrics,
     run_validation,
     inverse_sqrt_schedule,
     plot_lr_schedule,
 )
 
+
+parser = argparse.ArgumentParser(description="Train Tiny MoE")
+parser.add_argument(
+    "--resume",
+    type=Path,
+    metavar="RUN_CHECKPOINT_DIR",
+    help="Restore the latest complete step from a previous run's checkpoint directory",
+)
+parser.add_argument(
+    "--remat-experts",
+    action="store_true",
+    help="Recompute expert MLP activations during backpropagation to save memory",
+)
+parser.add_argument(
+    "--no-prefetch",
+    action="store_true",
+    help="Read training shards synchronously instead of keeping one shard ahead",
+)
+parser.add_argument(
+    "--ablation",
+    choices=ABLATIONS,
+    default="baseline",
+    help="Change one auxiliary loss or value residual setting",
+)
+parser.add_argument("--seed", type=int, default=1337, help="Model initialization seed")
+args = parser.parse_args()
 
 print(f"Jax Version: {jax.__version__}")
 print(f"Flax Version: {flax.__version__}")
@@ -90,7 +114,7 @@ jax.config.update("jax_default_matmul_precision", "BF16_BF16_F32")
 
 # Create model
 
-rngs = nnx.Rngs(default=jax.random.key(1337), gate_noise=jax.random.key(42))
+rngs = nnx.Rngs(default=jax.random.key(args.seed), gate_noise=jax.random.key(42))
 
 config = Config(
     name="Tiny_MoE",
@@ -105,19 +129,18 @@ config = Config(
     moe_bias=True,
     mlp_bias=False,
     attention_bias=False,
-    load_balance_loss_coeff=1e-2,
-    z_loss_coeff=5e-4,
+    **ABLATIONS[args.ablation],
     expert_load_factor=1.25,
     ln_epsilon=1e-5,
     logit_softcap=30.0,
     sdpa_implementation="flash_attn_jax" if device == "gpu" else "xla",
     window_size=(512, 0),  # sliding window attention (-1, -1) = full attention
 )
+train_logger.info(f"Ablation: {args.ablation} | initialization seed: {args.seed}")
 train_logger.info(f"Model config:\n{pformat(config)}")
 
 mesh = Mesh(jax.devices(), ["devices"])
 m = create_sharded_model(config, mesh, rngs)
-graphdef, rngstate, state = nnx.split(m, nnx.RngState, ...)
 total_params = count_params(m)
 moe_params = count_params(m, "moe")
 
@@ -146,45 +169,22 @@ class TrainerConfig:
     val: bool = True
     val_interval: int = 5000
     val_batches: int = 50  # Number of batches to use for validation
-    checkpoint_model: bool = False
-    checkpoint_optimizer: bool = False
     checkpoint_interval: int = 10000
 
 
 trconf = TrainerConfig()
 
 
-# Generate a weight decay mask
-# Exclude biases and layer norm /rms norm parameters
-graphdef, params, _ = nnx.split(m, nnx.Param, nnx.Variable)
-weight_decay_mask = jax.tree.map(
-    lambda x: len(x.value.shape) > 1, params, is_leaf=lambda n: isinstance(n, nnx.Param)
-)
-
-tx = optax.chain(
-    optax.clip_by_global_norm(trconf.max_grad_norm),
-    optax.adamw(
-        lambda step: inverse_sqrt_schedule(step, trconf.max_lr, trconf.warmup_steps),
-        b1=trconf.adam_b1,
-        b2=trconf.adam_b2,
-        weight_decay=trconf.weight_decay,
-        mask=weight_decay_mask,
-    ),
+tx, weight_decay_param_count = training_transform(
+    m,
+    max_lr=trconf.max_lr,
+    warmup_steps=trconf.warmup_steps,
+    max_grad_norm=trconf.max_grad_norm,
+    adam_b1=trconf.adam_b1,
+    adam_b2=trconf.adam_b2,
+    weight_decay=trconf.weight_decay,
 )
 optimizer = nnx.Optimizer(m, tx, wrt=nnx.Param)
-
-
-# Count the number of weight decay params
-def f(x, y):
-    if x:
-        return y.size
-    return 0
-
-
-weight_decay_params = jax.tree_util.tree_map(f, weight_decay_mask, params)
-weight_decay_param_count = jax.tree_util.tree_reduce(
-    lambda x, y: x + y, weight_decay_params, 0
-)
 train_logger.info(f"Weight decay param count: {weight_decay_param_count:,}")
 train_logger.info(f"Training config:\n{pformat(trconf)}")
 train_logger.info(f"Effective batch size per device: {trconf.mB // num_devices}")
@@ -225,9 +225,28 @@ val_dl = HuggingfaceDataLoader(dirpath="datasets/fineweb-edu/fineweb100B",
                                label="val",
                                quiet=True)
 
-# Train
+if args.resume is not None:
+    step = restore_training(
+        args.resume.resolve(), m, optimizer, trconf, train_dl, val_dl, mesh
+    )
+    train_logger.info(f"Restored step {step} from {args.resume}")
 
-with mesh:
+# Defer termination until the optimizer and both data cursors agree.
+stop_requested = False
+
+
+def request_stop(signum, frame):
+    global stop_requested
+    stop_requested = True
+
+
+checkpoint_dir = output_dir / config.name / "checkpoints" / run_name
+train_logger.info(f"Checkpoint directory: {checkpoint_dir}")
+with (
+    mesh,
+    new_checkpoints(checkpoint_dir) as checkpoints,
+    train_dl.prefetch(enabled=not args.no_prefetch),
+):
     train_losses = []
     append_to_csv(
         log_dir / f"{run_name}_train.csv",
@@ -235,6 +254,7 @@ with mesh:
             "step",
             "lr",
             "loss",
+            "logits_loss",
             "load_balance_loss",
             "z_loss",
             "time",
@@ -257,15 +277,25 @@ with mesh:
             "devices",
         ),
     )
-    m.train(add_noise=False, load_balance_loss=True, z_loss=True)
+    m.train(
+        add_noise=False,
+        load_balance_loss=True,
+        z_loss=True,
+        remat_experts=args.remat_experts,
+    )
+    train_logger.info(f"Rematerialize expert MLPs: {args.remat_experts}")
+    routing_path = log_dir / f"{run_name}_routing.csv"
     step = int(optimizer.step.value)  # Sync once at start
+    initial_step = step
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
     try:
-        while step < trconf.max_steps:
+        while step < trconf.max_steps and not stop_requested:
             batch, target = train_dl()
             batch = jax.device_put(batch.squeeze(), data_sharding)
             target = jax.device_put(target.squeeze(), data_sharding)
-            avg_loss, logits_loss, load_balance_loss, z_loss = step_fn(
-                m, optimizer, batch, target
+            avg_loss, logits_loss, load_balance_loss, z_loss, routing = step_fn(
+                m, optimizer, batch, target, return_routing=True
             )
             step += 1  # Python-side counter, no sync
 
@@ -285,7 +315,9 @@ with mesh:
                     )
 
                 tokens_processed = step * trconf.mB * trconf.T
-                lr = inverse_sqrt_schedule(step, trconf.max_lr, trconf.warmup_steps)
+                lr = inverse_sqrt_schedule(step - 1, trconf.max_lr, trconf.warmup_steps)
+                routing = jax.device_get(routing)
+                append_routing_metrics(routing_path, step, routing)
                 avg_loss_val = avg_loss.item()
                 logits_loss_val = logits_loss.item()
                 load_balance_loss_val = load_balance_loss.item()
@@ -311,6 +343,7 @@ with mesh:
                         step,
                         lr,
                         avg_loss_val,
+                        logits_loss_val,
                         load_balance_loss_val,
                         z_loss_val,
                         iter_time * 1000,
@@ -325,6 +358,8 @@ with mesh:
                     f"logits loss: {logits_loss_val:0.4f} | "
                     f"load balance loss: {load_balance_loss_val:0.4f} | "
                     f"z loss: {z_loss_val:0.4f} | "
+                    f"overflow: {routing['overflow'].mean():.2%} | "
+                    f"unrouted: {routing['unrouted'].mean():.2%} | "
                     f"avg iter time: {iter_time*1000:0.2f}ms | "
                     f"avg tok/sec: {tokens_per_sec:,.2f} | "
                     f"tokens processed: {tokens_processed:,} | "
@@ -345,22 +380,17 @@ with mesh:
                     log_dir / f"{run_name}_val.csv",
                     [step, val_loss, val_logits_loss],
                 )
-            if (
-                trconf.checkpoint_model
-                and step > 0
-                and step % trconf.checkpoint_interval == 0
-            ):
-                train_logger.info(f"Saving model checkpoint at step {step}")
-                save_checkpoint(m, output_dir, run_name, step)
-            if (
-                trconf.checkpoint_optimizer
-                and step > 0
-                and step % trconf.checkpoint_interval == 0
-            ):
-                train_logger.info(f"Saving optimizer checkpoint at step {step}")
-                save_optimizer_state(m, output_dir, run_name, optimizer)
-    except KeyboardInterrupt:
-        train_logger.warning("Received KeyboardInterrupt. Exiting...")
+            if step % trconf.checkpoint_interval == 0:
+                train_logger.info(f"Saving training checkpoint at step {step}")
+                save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
+
+        if step > initial_step and checkpoints.latest_step() != step:
+            train_logger.info(f"Saving final training checkpoint at step {step}")
+            save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
+        if stop_requested:
+            train_logger.warning(f"Training stopped at step {step}")
+        else:
+            train_logger.info("Training completed.")
     finally:
         plt.figure(figsize=(7, 5))
         plt.plot(
@@ -377,8 +407,3 @@ with mesh:
             bbox_inches="tight",
             transparent=True,
         )
-        if trconf.checkpoint_model:
-            save_checkpoint(m, output_dir, run_name, optimizer.step.value.item())
-        if trconf.checkpoint_optimizer:
-            save_optimizer_state(m, output_dir, run_name, optimizer)
-        train_logger.info("Training completed.")

@@ -42,7 +42,7 @@ class Block(nnx.Module):
         self.attn = Attention(config, rngs)
         self.moe = MoE(config, rngs)
 
-    def __call__(self, x, v1=None, value_lambda=None):
+    def __call__(self, x, v1=None, value_lambda=None, *, return_routing=False):
         attn_out, v1 = self.attn(
             self.rms_n_1(x),
             v1=v1,
@@ -50,7 +50,7 @@ class Block(nnx.Module):
             layer_idx=self.layer_idx,
         )
         x = x + attn_out
-        o = self.moe(self.rms_n_2(x))
+        o = self.moe(self.rms_n_2(x), return_routing=return_routing)
         x = x + o["y"]
         o["y"] = x
         return o, v1
@@ -83,7 +83,13 @@ class Tiny_MoE(nnx.Module):
             rngs=rngs,
         )
 
-    def __call__(self, x):
+    def __call__(self, x, *, return_routing=False):
+        hidden, *aux = self.hidden_states(x, return_routing=return_routing)
+        return self.embedding.attend(hidden), *aux
+
+    def hidden_states(self, x, *, return_routing=False):
+        """Return normalized features before the tied vocabulary projection."""
+        routing = []
         x_embed = self.embedding(x)
         v1 = None  # Will be captured from first block
 
@@ -91,7 +97,11 @@ class Tiny_MoE(nnx.Module):
         total_z_loss = 0
         for i in range(self.config.n_layer):
             value_lambda = self.value_residual_lambdas[i]
-            out, v1 = self.h[i](x_embed, v1=v1, value_lambda=value_lambda)
+            out, v1 = self.h[i](
+                x_embed, v1=v1, value_lambda=value_lambda, return_routing=return_routing
+            )
+            if return_routing:
+                routing.append(out["routing"])
             x_embed = out["y"]
 
             if self.load_balance_loss:
@@ -99,9 +109,15 @@ class Tiny_MoE(nnx.Module):
             if self.z_loss:
                 total_z_loss += out["z_loss"]
 
+        if self.config.aux_loss_reduction == "mean":
+            total_load_balance_loss /= self.config.n_layer
+            total_z_loss /= self.config.n_layer
+
         x_embed = self.rms_n_f(x_embed)
-        logits = self.embedding.attend(x_embed)
-        return logits, total_load_balance_loss, total_z_loss
+        outputs = (x_embed, total_load_balance_loss, total_z_loss)
+        if return_routing:
+            return *outputs, jax.tree.map(lambda *xs: jnp.stack(xs), *routing)
+        return outputs
 
 
 if __name__ == "__main__":

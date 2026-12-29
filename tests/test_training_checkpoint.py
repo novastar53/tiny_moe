@@ -1,0 +1,166 @@
+import tempfile
+import unittest
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import NamedTuple
+from unittest.mock import patch
+
+import flax.nnx as nnx
+import jax
+import numpy as np
+import optax
+
+import training_checkpoint
+from config import Config
+from tests.fixtures import Tokens
+from tiny_moe import Tiny_MoE
+from training_checkpoint import new_checkpoints, restore_training, save_training
+from utils import create_sharded_model, step_fn
+
+
+@dataclass
+class Training:
+    max_lr: float = 0.003
+
+
+class Run(NamedTuple):
+    model: Tiny_MoE
+    optimizer: nnx.Optimizer
+    trainer: Training
+    train: Tokens
+    val: Tokens
+
+
+class CheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.root = (
+            Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "run"
+        )
+        self.mesh = jax.sharding.Mesh(jax.devices(), ["devices"])
+        self.enterContext(self.mesh)
+        self.config = Config(
+            n_embed=16,
+            n_glu_hidden=16,
+            n_layer=2,
+            n_head=2,
+            n_kv_head=1,
+            vocab_size=32,
+            block_size=8,
+            moe_bias=True,
+            expert_load_factor=1.25,
+        )
+        self.trainer = Training()
+        self.sharding = jax.sharding.NamedSharding(
+            self.mesh, self.config.expert_partition_spec
+        )
+        self.tx = optax.adamw(optax.linear_schedule(self.trainer.max_lr, 0, 10))
+
+    def make_run(self, seed: int) -> Run:
+        rngs = nnx.Rngs(default=seed, gate_noise=seed + 1)
+        model = create_sharded_model(self.config, self.mesh, rngs)
+        model.train(add_noise=True, load_balance_loss=True, z_loss=True)
+        optimizer = nnx.Optimizer(model, self.tx, wrt=nnx.Param)
+        return Run(model, optimizer, self.trainer, Tokens("train"), Tokens("val"))
+
+    def update(self, run: Run):
+        x, y = run.train()
+        return step_fn(
+            run.model,
+            run.optimizer,
+            jax.device_put(x[0], self.sharding),
+            jax.device_put(y[0], self.sharding),
+        )
+
+    def assert_same_state(self, original, restored):
+        def arrays(run):
+            return jax.tree.leaves(nnx.state((run.model, run.optimizer)))
+
+        for a, b in zip(arrays(original), arrays(restored), strict=True):
+            self.assertEqual(a.dtype, b.dtype)
+            if jax.dtypes.issubdtype(a.dtype, jax.dtypes.prng_key):
+                a, b = jax.random.key_data(a), jax.random.key_data(b)
+            np.testing.assert_array_equal(a, b)
+        self.assertEqual(original.train.cursor(), restored.train.cursor())
+        self.assertEqual(original.val.cursor(), restored.val.cursor())
+
+    def test_resume(self):
+        original = self.make_run(11)
+        self.update(original)
+        # Distinct train/validation offsets catch swapped or duplicated cursors.
+        original.val()
+        original.val()
+        with new_checkpoints(self.root) as manager:
+            save_training(manager, *original)
+        (self.root / "2.orbax-checkpoint-tmp").mkdir()
+        resumed = self.make_run(23)
+        step = restore_training(self.root, *resumed, self.mesh)
+        self.assertEqual(step, 1)
+        self.assert_same_state(original, resumed)
+        np.testing.assert_array_equal(original.val(), resumed.val())
+        for _ in range(3):
+            expected = self.update(original)
+            actual = self.update(resumed)
+            self.assertTrue(np.isfinite(actual).all())
+            np.testing.assert_array_equal(expected, actual)
+            self.assert_same_state(original, resumed)
+
+    def test_retention_and_latest_complete_step(self):
+        run = self.make_run(11)
+        with new_checkpoints(self.root) as manager:
+            for _ in range(3):
+                self.update(run)
+                save_training(manager, *run)
+            self.assertEqual(sorted(manager.all_steps()), [2, 3])
+        self.assertFalse((self.root / "1").exists())
+        self.assertTrue((self.root / "2").is_dir())
+        resumed = self.make_run(23)
+        self.assertEqual(restore_training(self.root, *resumed, self.mesh), 3)
+        self.assert_same_state(run, resumed)
+        with self.assertRaises(FileExistsError):
+            new_checkpoints(self.root)
+
+    def test_reject_mismatched_configuration(self):
+        run = self.make_run(11)
+        self.update(run)
+        with new_checkpoints(self.root) as manager:
+            save_training(manager, *run)
+        model, opt, _, train, val = self.make_run(23)
+        with self.assertRaisesRegex(ValueError, "configuration mismatch"):
+            restore_training(
+                self.root, model, opt, Training(0.02), train, val, self.mesh
+            )
+        # These changes alter the computation without changing parameter shapes.
+        base = self.config
+        for overrides in (
+            {"rope_theta": 0.01},
+            {"aux_loss_reduction": "mean"},
+            {"value_residual_mode": "none"},
+            {"z_loss_coeff": 0.0},
+        ):
+            self.config = replace(base, **overrides)
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(
+                ValueError, "configuration mismatch"
+            ):
+                restore_training(self.root, *self.make_run(23), self.mesh)
+
+    def test_restore_before_ablation_options(self):
+        run = self.make_run(11)
+        self.update(run)
+        old = training_checkpoint._config(run.model, run.trainer)
+        del old["model"]["aux_loss_reduction"]
+        del old["model"]["value_residual_mode"]
+        with new_checkpoints(self.root) as manager, patch.object(
+            training_checkpoint, "_config", return_value=old
+        ):
+            save_training(manager, *run)
+        restored = self.make_run(23)
+        self.assertEqual(restore_training(self.root, *restored, self.mesh), 1)
+        self.assert_same_state(run, restored)
+
+    def test_missing_or_incomplete_run(self):
+        run = self.make_run(11)
+        with self.assertRaises(FileNotFoundError):
+            restore_training(self.root, *run, self.mesh)
+        (self.root / "1.orbax-checkpoint-tmp").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "No completed training checkpoint"):
+            restore_training(self.root, *run, self.mesh)
