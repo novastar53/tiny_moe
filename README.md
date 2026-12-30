@@ -305,6 +305,21 @@ The cursor advances only when training consumes a batch. A failed shard read
 raises an exception when the batch needs it and restores the previous cursor.
 Shutdown waits for an active read or download to finish.
 
+### Bounded training shard cache
+
+On an ephemeral instance, use `python train.py --max-cached-shards 3` to
+keep the previous, current and prefetched training shards during sequential
+training. The limit counts completed training downloads. Allow extra space for
+one incoming shard during download and validation. A limit of 1 disables
+prefetch. Omitting the flag keeps the existing unlimited download behavior.
+
+Each dataset repository has a dedicated `.tiny-moe-shards-*` cache inside the
+dataset directory. The loader uses existing dataset files first. Validation
+shards and files outside the managed cache are never evicted. The least
+recently read managed shard is evicted after a replacement passes validation.
+Resume with the same flag to reuse cached files. Evicted shards are downloaded
+again at the saved cursor, so the cache limit can change between runs.
+
 ### Checkpoints and recovery
 
 Training saves a complete Orbax checkpoint every 10,000 steps, on completion,

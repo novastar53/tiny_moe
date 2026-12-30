@@ -208,3 +208,6 @@ __marimo__/
 
 # Local rex snapshots
 /.rex/
+
+# Managed FineWeb training shard caches
+.tiny-moe-shards-*/

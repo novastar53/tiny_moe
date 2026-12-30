@@ -56,6 +56,15 @@ parser.add_argument(
     help="Recompute expert MLP activations during backpropagation (default: on)",
 )
 parser.add_argument(
+    "--max-cached-shards",
+    type=int,
+    metavar="N",
+    help=(
+        "Keep at most N downloaded training shards "
+        "(default: unlimited, 1 disables prefetch)"
+    ),
+)
+parser.add_argument(
     "--no-prefetch",
     action="store_true",
     help="Read training shards synchronously instead of keeping one shard ahead",
@@ -68,6 +77,8 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=1337, help="Model initialization seed")
 args = parser.parse_args()
+if args.max_cached_shards is not None and args.max_cached_shards < 1:
+    parser.error("--max-cached-shards must be a positive integer")
 
 print(f"Jax Version: {jax.__version__}")
 print(f"Flax Version: {flax.__version__}")
@@ -192,7 +203,10 @@ make_loaders = partial(
     dirpath="datasets/fineweb-edu/fineweb100B",
     batch_size=trconf.mB,
     block_size=trconf.T,
+    max_cached_shards=args.max_cached_shards,
 )
+if args.max_cached_shards is not None:
+    train_logger.info(f"Training shard cache limit: {args.max_cached_shards}")
 if args.resume is None:
     train_dl, val_dl = make_loaders()
 else:

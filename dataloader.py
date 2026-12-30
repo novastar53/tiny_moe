@@ -12,6 +12,8 @@ import numpy as np
 
 import tiktoken
 
+from shard_cache import TrainingShardCache
+
 logger = logging.getLogger(__name__)
 
 # Magic number for modded-nanogpt .bin format
@@ -364,8 +366,11 @@ def load_bin_shard(filepath: str | Path) -> np.ndarray:
     """
     filepath = Path(filepath)
     with open(filepath, "rb") as f:
-        header = np.frombuffer(f.read(BIN_HEADER_SIZE * 4), dtype=np.int32)
-        if len(header) != BIN_HEADER_SIZE or header[0] != BIN_MAGIC_NUMBER:
+        raw = f.read(BIN_HEADER_SIZE * 4)
+        if len(raw) != BIN_HEADER_SIZE * 4:
+            raise ValueError(f"Invalid shard header in {filepath}")
+        header = np.frombuffer(raw, dtype=np.int32)
+        if header[0] != BIN_MAGIC_NUMBER:
             raise ValueError(f"Invalid shard header in {filepath}")
         num_tokens = int(header[2])
         if num_tokens <= 0 or os.fstat(f.fileno()).st_size != f.tell() + 2 * num_tokens:
@@ -395,6 +400,7 @@ class HuggingfaceDataLoader(BaseDataLoader):
         num_train_shards: int | None = None,
         download: bool = True,
         cursor: dict | None = None,
+        max_cached_shards: int | None = None,
     ):
         """
         Args:
@@ -410,6 +416,7 @@ class HuggingfaceDataLoader(BaseDataLoader):
             num_train_shards: Limit number of train shards (None = all 1030)
             download: If True, download missing shards from HuggingFace
             cursor: Resume directly from a saved shard and token offset.
+            max_cached_shards: Bound managed training downloads, including prefetch.
         """
         self.dirpath = Path(dirpath)
         self.dirpath.mkdir(parents=True, exist_ok=True)
@@ -418,6 +425,11 @@ class HuggingfaceDataLoader(BaseDataLoader):
         self.hf_repo = hf_repo
         self.num_train_shards = num_train_shards
         self.download = download
+        self._cache = (
+            TrainingShardCache(self.dirpath, hf_repo, max_cached_shards)
+            if max_cached_shards is not None and label != "val"
+            else None
+        )
         super().__init__(
             batch_size,
             block_size,
@@ -444,31 +456,27 @@ class HuggingfaceDataLoader(BaseDataLoader):
         logger.info(f"HuggingfaceDataLoader: {len(shards)} shards ({label or 'all'})")
         return shards
 
-    def _get_shard_path(self, shard_name: str) -> Path:
-        """Get local path for shard, downloading from HuggingFace if needed."""
-        local_path = self.dirpath / shard_name
+    def _download_shard(self, name: str, directory: Path) -> None:
+        logger.info(f"Downloading {name} from {self.hf_repo}...")
+        try:
+            from huggingface_hub import hf_hub_download
 
-        if not local_path.exists() and self.download:
-            logger.info(f"Downloading {shard_name} from {self.hf_repo}...")
-            try:
-                from huggingface_hub import hf_hub_download
-
-                hf_hub_download(
-                    repo_id=self.hf_repo,
-                    filename=shard_name,
-                    repo_type="dataset",
-                    local_dir=self.dirpath,
-                )
-            except Exception as e:
-                raise RuntimeError(f"Failed to download {shard_name}: {e}")
-
-        return local_path
+            hf_hub_download(
+                repo_id=self.hf_repo,
+                filename=name,
+                repo_type="dataset",
+                local_dir=directory,
+            )
+        except Exception as e:
+            raise RuntimeError(f"Failed to download {name}: {e}") from e
 
     @contextmanager
     def prefetch(self, *, enabled: bool = True):
         """Keep one shard ahead. Only the training thread advances the cursor."""
         if self._pool is not None:
             raise RuntimeError("Shard prefetch is already active")
+        if self._cache is not None and self._cache.limit == 1:
+            enabled = False
         if not enabled or len(self.shards) < 2:
             yield
             return
@@ -484,7 +492,16 @@ class HuggingfaceDataLoader(BaseDataLoader):
                 self._pool = None
 
     def _read_shard(self, name: str) -> np.ndarray:
-        return load_bin_shard(self._get_shard_path(name))
+        local = self.dirpath / name
+        if local.exists():
+            return load_bin_shard(local)
+        if self._cache is not None and name.startswith("fineweb_train_"):
+            download = self._download_shard if self.download else None
+            with self._cache.shard(name, download) as path:
+                return load_bin_shard(path)
+        if self.download:
+            self._download_shard(name, self.dirpath)
+        return load_bin_shard(local)
 
     def _schedule_next(self):
         name = self.shards[(self.cur_shard + 1) % len(self.shards)]
@@ -518,6 +535,7 @@ def create_training_loaders(
     batch_size: int,
     block_size: int,
     download: bool = True,
+    max_cached_shards: int | None = None,
 ) -> tuple[HuggingfaceDataLoader, HuggingfaceDataLoader]:
     """Start both FineWeb streams at their saved cursors or at the beginning."""
     options = dict(
@@ -528,6 +546,11 @@ def create_training_loaders(
         download=download,
     )
     return (
-        HuggingfaceDataLoader(**options, label="train", cursor=train_cursor),
+        HuggingfaceDataLoader(
+            **options,
+            label="train",
+            cursor=train_cursor,
+            max_cached_shards=max_cached_shards,
+        ),
         HuggingfaceDataLoader(**options, label="val", quiet=True, cursor=val_cursor),
     )

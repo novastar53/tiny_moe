@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import flax.nnx as nnx
 import jax
@@ -14,7 +14,7 @@ import optax
 import training_checkpoint
 from config import Config
 from dataloader import BaseDataLoader, HuggingfaceDataLoader, create_training_loaders
-from tests.fixtures import Tokens
+from tests.fixtures import Tokens, download_shard
 from tiny_moe import Tiny_MoE
 from training_checkpoint import new_checkpoints, restore_training, save_training
 from utils import create_sharded_model, create_training_state, step_fn
@@ -231,6 +231,49 @@ class CheckpointTests(unittest.TestCase):
                 np.testing.assert_array_equal(val(), val_dl())
                 self.assertEqual(train.cursor(), train_dl.cursor())
                 self.assertEqual(val.cursor(), val_dl.cursor())
+
+    def test_resume_redownloads_evicted_shard_at_saved_offset(self):
+        make_loaders = partial(
+            create_training_loaders,
+            dirpath=str(self.root.parent),
+            batch_size=8,
+            block_size=8,
+            max_cached_shards=2,
+        )
+        download = Mock(side_effect=download_shard)
+        with patch.dict("sys.modules", huggingface_hub=Mock(hf_hub_download=download)):
+            train, val = make_loaders()
+            original = self.make_run(11)._replace(train=train, val=val)
+            self.update(original)
+            self.update(original)
+            val()
+            saved = train.cursor()
+            self.assertEqual(saved["position"], 39)
+            with new_checkpoints(self.root) as manager:
+                save_training(manager, *original)
+
+            expected = [(train(), val()) for _ in range(5)]
+            self.assertFalse((train._cache.directory / saved["filename"]).exists())
+            download.reset_mock()
+            resumed = self.make_run(23)
+            step, train, val = training_checkpoint.restore_training_with_loaders(
+                self.root,
+                resumed.model,
+                resumed.optimizer,
+                self.trainer,
+                self.mesh,
+                make_loaders,
+            )
+            self.assertEqual(step, 2)
+            self.assertEqual(train.cursor(), saved)
+            download.assert_called_once()
+            self.assertEqual(download.call_args.kwargs["filename"], saved["filename"])
+            with train.prefetch():
+                for x, y in expected:
+                    np.testing.assert_array_equal(train(), x)
+                    np.testing.assert_array_equal(val(), y)
+            self.assertEqual(train.cursor(), original.train.cursor())
+            self.assertEqual(val.cursor(), original.val.cursor())
 
     def test_resume_requires_both_checkpoint_cursors(self):
         run = self.make_run(11)
