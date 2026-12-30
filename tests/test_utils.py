@@ -1,7 +1,10 @@
 import csv
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import flax.nnx as nnx
 import jax
@@ -14,11 +17,51 @@ from tiny_moe import Tiny_MoE
 from utils import (
     append_routing_metrics,
     compute_val_loss,
+    inverse_sqrt_schedule,
     loss_fn,
+    plot_lr_schedule,
     step_fn,
     token_loss,
     training_transform,
 )
+
+
+class LearningRatePlotTests(unittest.TestCase):
+    def test_billion_step_plot_preserves_peak_and_decay_without_full_array(self):
+        plot = Mock()
+        output = io.StringIO()
+        total, width = 1_562_500_000, 100
+        warmup = total // 100
+        # Catch a return to the original allocation before it can exhaust RAM.
+        with (
+            patch.dict("sys.modules", plotext=plot),
+            patch("utils.jnp.arange", side_effect=AssertionError("full schedule")),
+            redirect_stdout(output),
+        ):
+            plot_lr_schedule(total, 0.008, 0.01, width=width)
+        steps, rates = plot.plot.call_args_list[0].args
+        self.assertLessEqual(len(steps), width + 3)
+        self.assertEqual(steps, sorted(set(steps)))
+        self.assertEqual((steps[0], steps[-1]), (0, total - 1))
+        self.assertIn(warmup - 1, steps)
+        self.assertIn(warmup, steps)
+        self.assertAlmostEqual(rates[steps.index(warmup - 1)], 0.008)
+        self.assertAlmostEqual(rates[-1], 0.0008)
+        self.assertIn("0.000800", output.getvalue())
+        plot.show.assert_called_once()
+
+    def test_short_plot_matches_every_optimizer_update(self):
+        for total, warmup in ((1, 1), (12, 3), (12, 0), (12, 12)):
+            with self.subTest(total=total, warmup=warmup):
+                plot = Mock()
+                with patch.dict("sys.modules", plotext=plot), redirect_stdout(
+                    io.StringIO()
+                ):
+                    plot_lr_schedule(total, 0.008, warmup / total)
+                steps, rates = plot.plot.call_args_list[0].args
+                self.assertEqual(steps, list(range(total)))
+                expected = inverse_sqrt_schedule(jnp.arange(total), 0.008, warmup)
+                np.testing.assert_allclose(rates, expected, rtol=1e-6)
 
 
 class LossTests(unittest.TestCase):

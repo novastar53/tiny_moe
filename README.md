@@ -54,6 +54,34 @@ JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=2 python -m u
 The suite also runs with one or eight virtual CPU devices. Set the device count
 before Python starts.
 
+### Local rex regression tests
+
+With rex 0.2.0, Git and rsync 3 on your PATH, run both workflows locally
+from the activated CPU environment.
+
+```bash
+python -m unittest tests.test_rex_local -v
+```
+
+Test discovery also runs these tests when rex is installed. Each test creates
+a temporary Git repository from selected current source files, including
+uncommitted edits, and runs rex with `--host local`. The tests reuse the
+active Python interpreter and isolate the rex registry, worker and snapshots.
+They exercise hardware matching, dry run, checkout, preflight, execution,
+streaming and a verified artifact pull. No SSH, GPU, Hub login or external
+dataset is required.
+
+- The CPU smoke test runs two synthetic optimizer updates with XLA attention.
+- Recovery uploads a tiny Orbax checkpoint to an offline fixture at step 2.
+  A separate process downloads it and saves step 3. The test compares model
+  and optimizer state and both dataset cursors with uninterrupted training.
+  The real learning-rate chart renders a bounded sample of the full schedule,
+  including the warmup peak and final update.
+
+The [GPU smoke test](#gpu-smoke-test-with-rex) and
+[Hub recovery workload](#checkpoint-recovery-with-rex) still require a CUDA
+worker to verify Flash Attention and the live transfer path.
+
 ## Training
 
 [config.py](config.py) defines the architecture shared by training, evaluation

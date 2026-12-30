@@ -393,7 +393,13 @@ def inverse_sqrt_schedule(step, max_lr, warmup_steps):
     return jnp.where(step < warmup_steps, warmup_lr, regular_lr)
 
 
-def plot_lr_schedule(max_steps, max_lr, warmup_ratio, width=80, height=20):
+def plot_lr_schedule(
+    max_steps: int,
+    max_lr: float,
+    warmup_ratio: float,
+    width: int = 80,
+    height: int = 20,
+) -> None:
     """
     Plot the inverse square root learning rate schedule using ASCII art.
 
@@ -410,24 +416,30 @@ def plot_lr_schedule(max_steps, max_lr, warmup_ratio, width=80, height=20):
         print("plotext not found. Install with: uv add plotext")
         raise
 
+    if max_steps < 1 or width < 1 or height < 1 or not 0 <= warmup_ratio <= 1:
+        raise ValueError(
+            "Expected positive steps and dimensions and a warmup ratio in [0, 1]"
+        )
     warmup_steps = int(max_steps * warmup_ratio)
 
-    # Generate schedule
-    steps = jnp.arange(max_steps)
-    lrs = inverse_sqrt_schedule(steps, max_lr, warmup_steps)
+    # A run can have billions of updates. Sample one point per column and
+    # retain both sides of the warmup boundary and the exact last update.
+    stride = (max_steps + width - 1) // width
+    samples = set(range(0, max_steps, stride))
+    samples.add(max_steps - 1)
+    if warmup_steps:
+        samples.add(warmup_steps - 1)
+    if warmup_steps < max_steps:
+        samples.add(warmup_steps)
+    steps = sorted(samples)
+    rates = inverse_sqrt_schedule(
+        jnp.asarray(steps, dtype=jnp.float32), max_lr, warmup_steps
+    ).tolist()
 
-    # Convert to Python lists for plotext
-    steps_list = steps.tolist()
-    lrs_list = lrs.tolist()
-
-    # Create plot
+    plt.clear_figure()
     plt.plot_size(width, height)
-    plt.plot(steps_list, lrs_list, color="white")
-
-    # Add vertical line marking warmup end
-    lr_min = float(lrs.min())
-    lr_max = float(lrs.max())
-    plt.plot([warmup_steps, warmup_steps], [lr_min, lr_max], color="white")
+    plt.plot(steps, rates, color="white")
+    plt.plot([warmup_steps, warmup_steps], [min(rates), max(rates)], color="white")
 
     # Completely black with white content
     plt.canvas_color("black")
@@ -445,14 +457,12 @@ def plot_lr_schedule(max_steps, max_lr, warmup_ratio, width=80, height=20):
 
     plt.show()
 
-    # Print statistics with warmup phase information
-    max_lr_actual = float(lrs[:warmup_steps].max()) if warmup_steps > 0 else max_lr
-    min_lr_actual = (
-        float(lrs[warmup_steps:].min()) if warmup_steps < max_steps else max_lr
-    )
+    # The last warmup update is the peak. Cooling decreases to the final rate.
+    max_lr_actual = max(rates)
+    min_lr_actual = rates[-1]
 
     print(f"\n{'='*60}")
-    print(f"Learning Rate Schedule Statistics:")
+    print("Learning Rate Schedule Statistics:")
     print(f"{'='*60}")
     print(f"  Total steps:     {max_steps:,}")
     print(f"  Warmup phase:    0 → {warmup_steps:,} steps ({warmup_ratio*100:.1f}%)")
@@ -461,5 +471,5 @@ def plot_lr_schedule(max_steps, max_lr, warmup_ratio, width=80, height=20):
     )
     print(f"  Max LR:          {max_lr_actual:.6f}")
     print(f"  Min LR:          {min_lr_actual:.6f}")
-    print(f"  LR decay:        inverse sqrt (1/√step)")
+    print("  LR decay:        inverse sqrt (1/√step)")
     print(f"{'='*60}\n")

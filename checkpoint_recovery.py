@@ -13,7 +13,15 @@ from checkpoint_download import hf_run_name
 
 
 def run_recovery(
-    output: Path, repo: str, *, should_stop: Callable[[], bool] = lambda: False
+    output: Path,
+    repo: str,
+    *,
+    should_stop: Callable[[], bool] = lambda: False,
+    train_command: tuple[str, ...] = (
+        sys.executable,
+        "-u",
+        str(Path(__file__).with_name("train.py")),
+    ),
 ) -> None:
     """Run two updates, restore their checkpoint, then finish one more update."""
     if not repo:
@@ -26,9 +34,7 @@ def run_recovery(
         logs = output / phase
         logs.mkdir(parents=True, exist_ok=False)
         command = [
-            sys.executable,
-            "-u",
-            str(Path(__file__).with_name("train.py")),
+            *train_command,
             "--hf-repo",
             repo,
             "--log-dir",
