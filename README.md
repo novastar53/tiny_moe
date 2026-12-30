@@ -323,10 +323,13 @@ python train.py --resume training_runs/Tiny_MoE/checkpoints/RUN_NAME
 ```
 
 The latest completed step restores model parameters, router RNG state,
-AdamW state, and both dataset cursors. Use the same model and trainer
-configuration, device count, and dataset shards. A resumed run gets a fresh
-log and checkpoint directory. The source run stays intact. Older standalone
-model or optimizer files do not contain enough state for this command.
+AdamW state, and both dataset cursors. On resume, `nnx.eval_shape()` builds
+model and optimizer templates without allocating a fresh set of weights and
+moments. Orbax restores the arrays directly into their target shardings.
+Use the same model and trainer configuration, device count, and dataset shards.
+A resumed run gets a fresh log and checkpoint directory. The source run stays
+intact. Older standalone model or optimizer files do not contain enough state
+for this command.
 
 ### Load a trained model for inference
 

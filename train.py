@@ -16,7 +16,6 @@ import numpy as np
 import jax
 from jax.sharding import Mesh, PartitionSpec, NamedSharding
 import flax
-import flax.nnx as nnx
 import optax
 
 from logging_config import setup_logging
@@ -28,9 +27,8 @@ from training_checkpoint import new_checkpoints, restore_training, save_training
 from dataloader import BlendedCloudDataLoader, DataLoader, HuggingfaceDataLoader
 from utils import (
     generate_readable_code,
-    create_sharded_model,
+    create_training_state,
     step_fn,
-    training_transform,
     append_to_csv,
     append_routing_metrics,
     run_validation,
@@ -118,18 +116,8 @@ train_logger.info(f"Devices ({num_devices}): {mesh.devices.tolist()}")
 #####################################
 jax.config.update("jax_default_matmul_precision", "BF16_BF16_F32")
 
-# Create model
-
-rngs = nnx.Rngs(default=jax.random.key(args.seed), gate_noise=jax.random.key(42))
-
-train_logger.info(f"Ablation: {args.ablation} | initialization seed: {args.seed}")
+train_logger.info(f"Ablation: {args.ablation}")
 train_logger.info(f"Model config:\n{pformat(config)}")
-
-m = create_sharded_model(config, mesh, rngs)
-train_logger.info(
-    f"Verified {config.n_experts} experts per layer across {num_devices} devices "
-    f"({config.n_experts // num_devices} per device) in all {config.n_layer} layers"
-)
 
 # Set up training config
 
@@ -158,27 +146,22 @@ class TrainerConfig:
 trconf = TrainerConfig()
 
 
-tx, weight_decay_param_count = training_transform(
-    m,
+if args.resume is None:
+    train_logger.info(f"Initialization seed: {args.seed}")
+else:
+    train_logger.info(f"Preparing checkpoint restore from {args.resume}")
+
+m, optimizer, weight_decay_param_count = create_training_state(
+    config,
+    mesh,
+    seed=args.seed,
+    abstract=args.resume is not None,
     max_lr=trconf.max_lr,
     warmup_steps=trconf.warmup_steps,
     max_grad_norm=trconf.max_grad_norm,
     adam_b1=trconf.adam_b1,
     adam_b2=trconf.adam_b2,
     weight_decay=trconf.weight_decay,
-)
-optimizer = nnx.Optimizer(m, tx, wrt=nnx.Param)
-layout = sharding_summary(m, optimizer)
-train_logger.info(
-    f"Parameters: {layout['total_params']:,} total | "
-    f"{layout['sharded_params']:,} sharded | {layout['replicated_params']:,} replicated"
-)
-param_gib = layout["parameter_bytes_per_device"] / 2**30
-adam_gib = layout["optimizer_bytes_per_device"] / 2**30
-train_logger.info(
-    f"Estimated storage per device: {param_gib:.2f} GiB parameters + "
-    f"{adam_gib:.2f} GiB AdamW = {param_gib + adam_gib:.2f} GiB "
-    "(excludes gradients, activations and temporary buffers)"
 )
 train_logger.info(f"Weight decay param count: {weight_decay_param_count:,}")
 train_logger.info(f"Training config:\n{pformat(trconf)}")
@@ -225,6 +208,23 @@ if args.resume is not None:
         args.resume.resolve(), m, optimizer, trconf, train_dl, val_dl, mesh
     )
     train_logger.info(f"Restored step {step} from {args.resume}")
+
+train_logger.info(
+    f"Verified {config.n_experts} experts per layer across {num_devices} devices "
+    f"({config.n_experts // num_devices} per device) in all {config.n_layer} layers"
+)
+layout = sharding_summary(m, optimizer)
+train_logger.info(
+    f"Parameters: {layout['total_params']:,} total | "
+    f"{layout['sharded_params']:,} sharded | {layout['replicated_params']:,} replicated"
+)
+param_gib = layout["parameter_bytes_per_device"] / 2**30
+adam_gib = layout["optimizer_bytes_per_device"] / 2**30
+train_logger.info(
+    f"Estimated storage per device: {param_gib:.2f} GiB parameters + "
+    f"{adam_gib:.2f} GiB AdamW = {param_gib + adam_gib:.2f} GiB "
+    "(excludes gradients, activations and temporary buffers)"
+)
 
 # Defer termination until the optimizer and both data cursors agree.
 stop_requested = False

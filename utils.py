@@ -329,6 +329,36 @@ def training_transform(
     return tx, sum(jax.tree.leaves(sizes))
 
 
+def create_training_state(
+    config: Config,
+    mesh: jax.sharding.Mesh,
+    *,
+    seed: int,
+    abstract: bool = False,
+    **optimizer_options: float,
+) -> tuple[Tiny_MoE, nnx.Optimizer, int]:
+    """Initialize a fresh run or build shape-only templates for checkpoint restore."""
+    if abstract:
+        validate_expert_mesh(config, mesh)
+        model = nnx.eval_shape(
+            lambda: Tiny_MoE(config, nnx.Rngs(default=0, gate_noise=0))
+        )
+    else:
+        model = create_sharded_model(
+            config, mesh, nnx.Rngs(default=seed, gate_noise=42)
+        )
+
+    tx, decay_count = training_transform(model, **optimizer_options)
+
+    def make_optimizer(m: Tiny_MoE) -> nnx.Optimizer:
+        return nnx.Optimizer(m, tx, wrt=nnx.Param)
+
+    optimizer = (
+        nnx.eval_shape(make_optimizer, model) if abstract else make_optimizer(model)
+    )
+    return model, optimizer, decay_count
+
+
 def inverse_sqrt_schedule(step, max_lr, warmup_steps):
     """
     Inverse square root learning rate schedule.

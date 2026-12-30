@@ -15,7 +15,7 @@ from config import Config
 from tests.fixtures import Tokens
 from tiny_moe import Tiny_MoE
 from training_checkpoint import new_checkpoints, restore_training, save_training
-from utils import create_sharded_model, step_fn
+from utils import create_sharded_model, create_training_state, step_fn
 
 
 @dataclass
@@ -124,6 +124,63 @@ class CheckpointTests(unittest.TestCase):
                 self.assertTrue(any(a.is_deleted() for a in opt_state))
         np.testing.assert_array_equal(x, tokens[0])
         np.testing.assert_array_equal(y, targets[0])
+
+    def test_abstract_restore_matches_uninterrupted_training(self):
+        def make_run(*, abstract: bool) -> tuple[Run, int]:
+            model, optimizer, decay_count = create_training_state(
+                self.config,
+                self.mesh,
+                seed=11,
+                abstract=abstract,
+                max_lr=self.trainer.max_lr,
+                warmup_steps=2,
+            )
+            run = Run(model, optimizer, self.trainer, Tokens("train"), Tokens("val"))
+            return run, decay_count
+
+        original, decay_count = make_run(abstract=False)
+        original.model.train(add_noise=True, load_balance_loss=True, z_loss=True)
+        self.update(original)
+        self.update(original)
+        original.val()
+        with new_checkpoints(self.root) as manager:
+            save_training(manager, *original)
+
+        with patch("utils.create_sharded_model") as initialize:
+            resumed, restored_count = make_run(abstract=True)
+            initialize.assert_not_called()
+        self.assertEqual(restored_count, decay_count)
+        for obj in (resumed.model, resumed.optimizer):
+            leaves = jax.tree.leaves(nnx.state(obj))
+            self.assertTrue(leaves)
+            for leaf in leaves:
+                self.assertIsInstance(leaf, jax.ShapeDtypeStruct)
+
+        self.assertEqual(restore_training(self.root, *resumed, self.mesh), 2)
+        resumed.model.train(add_noise=True, load_balance_loss=True, z_loss=True)
+        self.assert_same_state(original, resumed)
+        for before, after in zip(original[:2], resumed[:2], strict=True):
+            for expected, actual in zip(
+                jax.tree.leaves(nnx.state(before)),
+                jax.tree.leaves(nnx.state(after)),
+                strict=True,
+            ):
+                self.assertIsInstance(actual, jax.Array)
+                self.assertTrue(
+                    actual.sharding.is_equivalent_to(expected.sharding, actual.ndim)
+                )
+
+        # The next batch crosses a shard boundary. Gate noise consumes restored RNGs.
+        np.testing.assert_array_equal(original.val(), resumed.val())
+        for step in range(3, 6):
+            expected = self.update(original, return_routing=True)
+            actual = self.update(resumed, return_routing=True)
+            for a, b in zip(
+                jax.tree.leaves(expected), jax.tree.leaves(actual), strict=True
+            ):
+                np.testing.assert_array_equal(a, b)
+            self.assertEqual(int(resumed.optimizer.step.value), step)
+            self.assert_same_state(original, resumed)
 
     def test_resume(self):
         original = self.make_run(11)

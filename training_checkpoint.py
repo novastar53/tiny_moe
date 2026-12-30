@@ -127,6 +127,26 @@ def open_checkpoint(
         yield manager, step, metadata
 
 
+def _restore_target(
+    model: nnx.Module, mesh: jax.sharding.Mesh, optimizer: nnx.Optimizer | None = None
+) -> dict:
+    """Derive Orbax array layouts from NNX metadata, including AdamW moments."""
+    # Encode typed RNG keys by shape, without reading or creating model arrays.
+    state = {
+        "model": jax.eval_shape(
+            lambda s: jax.tree.map(_encode_key, s), nnx.state(model)
+        )
+    }
+    if optimizer is not None:
+        state["optimizer"] = nnx.state(optimizer)
+    shardings = nnx.get_named_sharding(state, mesh)
+    return jax.tree.map(
+        lambda x, sharding: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding),
+        state,
+        shardings,
+    )
+
+
 def restore_model_state(
     manager: ocp.CheckpointManager,
     step: int,
@@ -134,16 +154,9 @@ def restore_model_state(
     mesh: jax.sharding.Mesh,
 ) -> None:
     """Populate an abstract NNX model without reading optimizer arrays."""
-    template = nnx.state(model)
-    encoded = jax.eval_shape(lambda s: jax.tree.map(_encode_key, s), template)
-    shardings = nnx.get_named_sharding(encoded, mesh)
-    target = jax.tree.map(
-        lambda x, sharding: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding),
-        encoded,
-        shardings,
-    )
+    target = _restore_target(model, mesh)
     # Orbax matches partial restores by serialized paths, including NNX .value.
-    item = ocp.tree.serialize_tree({"model": target})
+    item = ocp.tree.serialize_tree(target)
     restored = manager.restore(
         step,
         args=ocp.args.PyTreeRestore(
@@ -152,8 +165,8 @@ def restore_model_state(
             partial_restore=True,
         ),
     )
-    state = ocp.tree.deserialize_tree(restored["model"], target)
-    nnx.update(model, jax.tree.map(_decode_key, template, state))
+    state = ocp.tree.deserialize_tree(restored["model"], target["model"])
+    nnx.update(model, jax.tree.map(_decode_key, nnx.state(model), state))
     verify_expert_sharding(model, mesh)
 
 
@@ -165,16 +178,7 @@ def restore_training(
         if metadata["config"] != _config(model, trainer):
             raise ValueError("Checkpoint model or trainer configuration mismatch")
 
-        def restore_target(x):
-            # Fresh Optax counters can be local before the first sharded step.
-            sharding = x.sharding
-            if isinstance(sharding, jax.sharding.SingleDeviceSharding):
-                sharding = jax.sharding.NamedSharding(
-                    mesh, jax.sharding.PartitionSpec()
-                )
-            return jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding)
-
-        target = jax.tree.map(restore_target, _state(model, optimizer))
+        target = _restore_target(model, mesh, optimizer)
         state = manager.restore(step, args=ocp.args.StandardRestore(target))
 
     if int(state["optimizer"]["step"].value) != step:
