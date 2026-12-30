@@ -13,9 +13,11 @@ import numpy as np
 import optax
 
 import training_checkpoint
+from checkpoint_download import remote_checkpoint
+from checkpoint_files import checkpoint_files
 from config import Config
 from dataloader import BaseDataLoader, HuggingfaceDataLoader, create_training_loaders
-from tests.fixtures import Tokens, download_shard
+from tests.fixtures import Tokens, checkpoint_hub, download_shard
 from tiny_moe import Tiny_MoE
 from training_checkpoint import (
     new_checkpoints,
@@ -237,6 +239,58 @@ class CheckpointTests(unittest.TestCase):
                 np.testing.assert_array_equal(val(), val_dl())
                 self.assertEqual(train.cursor(), train_dl.cursor())
                 self.assertEqual(val.cursor(), val_dl.cursor())
+
+    def test_remote_resume_matches_uninterrupted_training(self):
+        original = self.make_run(11)
+        contents = {}
+        with new_checkpoints(self.root) as manager:
+            for step in (1, 2):
+                self.update(original)
+                original.val()
+                save_training(manager, *original)
+                folder = self.root / str(step)
+                for name in checkpoint_files(folder):
+                    contents[f"checkpoints/run/{step}/{name}"] = (
+                        folder / name
+                    ).read_bytes()
+
+        def loaders(train_cursor, val_cursor):
+            train, val = Tokens("train"), Tokens("val")
+            train.restore_cursor(train_cursor)
+            val.restore_cursor(val_cursor)
+            return train, val
+
+        for requested, expected in ((1, 1), (None, 2)):
+            with self.subTest(step=requested), checkpoint_hub(Mock(), contents):
+                resumed = self.make_run(23)
+                with remote_checkpoint(
+                    "owner/model", "run", requested, staging_dir=self.root.parent
+                ) as (directory, selected):
+                    self.assertEqual(selected, expected)
+                    step, train, val = (
+                        training_checkpoint.restore_training_with_loaders(
+                            directory,
+                            resumed.model,
+                            resumed.optimizer,
+                            self.trainer,
+                            self.mesh,
+                            loaders,
+                            step=selected,
+                        )
+                    )
+                self.assertFalse(directory.exists())
+                resumed = resumed._replace(train=train, val=val)
+                self.assertEqual(step, expected)
+                if step == 1:
+                    self.update(resumed)
+                    resumed.val()
+                self.assert_same_state(original, resumed)
+                if requested is None:
+                    np.testing.assert_array_equal(original.val(), resumed.val())
+                    np.testing.assert_array_equal(
+                        self.update(original), self.update(resumed)
+                    )
+                    self.assert_same_state(original, resumed)
 
     def test_resume_redownloads_evicted_shard_at_saved_offset(self):
         make_loaders = partial(
@@ -487,6 +541,12 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(sorted(manager.all_steps()), [2, 3])
         self.assertFalse((self.root / "1").exists())
         self.assertTrue((self.root / "2").is_dir())
+        earlier = self.make_run(23)
+        self.assertEqual(restore_training(self.root, *earlier, self.mesh, step=2), 2)
+        self.update(earlier)
+        self.assert_same_state(run, earlier)
+        with self.assertRaises(FileNotFoundError):
+            restore_training(self.root, *earlier, self.mesh, step=1)
         resumed = self.make_run(23)
         self.assertEqual(restore_training(self.root, *resumed, self.mesh), 3)
         self.assert_same_state(run, resumed)

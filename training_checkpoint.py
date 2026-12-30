@@ -205,10 +205,12 @@ def restore_training_with_loaders(
     trainer,
     mesh: jax.sharding.Mesh,
     make_loaders: Callable[[dict, dict], tuple],
+    *,
+    step: int | None = None,
 ) -> tuple:
     """Restore arrays and build loaders from the same completed checkpoint."""
     validate_expert_mesh(model.config, mesh)
-    with open_checkpoint(directory) as (manager, step, metadata):
+    with open_checkpoint(directory, step) as (manager, step, metadata):
         if metadata["config"] != _config(model, trainer):
             raise ValueError("Checkpoint model or trainer configuration mismatch")
 
@@ -227,7 +229,15 @@ def restore_training_with_loaders(
 
 
 def restore_training(
-    directory: Path, model, optimizer, trainer, train_dl, val_dl, mesh
+    directory: Path,
+    model,
+    optimizer,
+    trainer,
+    train_dl,
+    val_dl,
+    mesh,
+    *,
+    step: int | None = None,
 ) -> int:
     """Restore into existing loaders for callers that already own them."""
 
@@ -237,6 +247,6 @@ def restore_training(
         return train_dl, val_dl
 
     step, _, _ = restore_training_with_loaders(
-        directory, model, optimizer, trainer, mesh, restore_loaders
+        directory, model, optimizer, trainer, mesh, restore_loaders, step=step
     )
     return step

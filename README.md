@@ -340,7 +340,10 @@ with the name from the log.
 python train.py --resume training_runs/Tiny_MoE/checkpoints/RUN_NAME
 ```
 
-The latest completed step restores model parameters, router RNG state,
+Use `--resume-step STEP` with either local or remote recovery to select an
+exact step. By default the loader selects the latest completed step.
+
+The checkpoint restores model parameters, router RNG state,
 AdamW state, and both dataset cursors. On resume, `nnx.eval_shape()` builds
 model and optimizer templates without allocating a fresh set of weights and
 moments. Orbax restores the arrays directly into their target shardings.
@@ -370,8 +373,27 @@ evicting that local step. Transient failures get up to three attempts with
 one- and two-second delays. A permanent failure or exhausted retries leave
 the snapshot on disk and fail the run at eviction or shutdown. Graceful
 shutdown waits for queued uploads. If the instance is destroyed abruptly,
-only completed remote commits are durable. To resume on a fresh instance,
-download the run directory first and pass its local path to `--resume`.
+only completed remote commits are durable.
+
+### Resume on a fresh GPU instance
+
+Use the original run name from the log or the repository's `checkpoints/`
+directory. The same Hugging Face repository receives new checkpoints under
+a fresh run name, so the token needs read and write access.
+
+```bash
+python train.py --hf-repo OWNER/NAME --resume-hf RUN_NAME
+python train.py --hf-repo OWNER/NAME --resume-hf RUN_NAME --resume-step 10000
+```
+
+The loader pins one Hub revision and selects the highest numeric step with
+the required Orbax metadata, manifest and data files. An explicit step must
+exist and be complete. Only the selected step downloads into a temporary
+directory under `training_runs/`. Allow space for one snapshot during restore.
+The loader verifies file paths, sizes and Hub checksums before opening Orbax.
+An interrupted transfer or a failed check stops recovery and clears the
+temporary files. The loader never silently switches steps after a download
+has started. Use either `--resume` or `--resume-hf` for a given run.
 
 ### Load a trained model for inference
 

@@ -5,6 +5,7 @@
 
 import argparse
 import signal
+from contextlib import nullcontext
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -19,6 +20,7 @@ from jax.sharding import Mesh, PartitionSpec, NamedSharding
 import flax
 import optax
 
+from checkpoint_download import hf_run_name, remote_checkpoint
 from logging_config import setup_logging
 from model_sharding import sharding_summary, validate_expert_mesh
 from config import ABLATIONS, Config
@@ -43,11 +45,24 @@ from utils import (
 
 
 parser = argparse.ArgumentParser(description="Train Tiny MoE")
-parser.add_argument(
+source = parser.add_mutually_exclusive_group()
+source.add_argument(
     "--resume",
     type=Path,
     metavar="RUN_CHECKPOINT_DIR",
-    help="Restore the latest complete step from a previous run's checkpoint directory",
+    help="Restore a local run's checkpoint directory",
+)
+source.add_argument(
+    "--resume-hf",
+    type=hf_run_name,
+    metavar="RUN_NAME",
+    help="Restore a training run from --hf-repo",
+)
+parser.add_argument(
+    "--resume-step",
+    type=int,
+    metavar="STEP",
+    help="Select a checkpoint for --resume or --resume-hf (default: latest complete)",
 )
 parser.add_argument(
     "--remat-experts",
@@ -82,6 +97,14 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=1337, help="Model initialization seed")
 args = parser.parse_args()
+resuming = args.resume is not None or args.resume_hf is not None
+if args.resume_hf is not None and args.hf_repo is None:
+    parser.error("--resume-hf requires --hf-repo OWNER/NAME")
+if args.resume_step is not None:
+    if not resuming:
+        parser.error("--resume-step requires --resume or --resume-hf")
+    if args.resume_step < 0:
+        parser.error("--resume-step must be nonnegative")
 if args.hf_repo is not None:
     from huggingface_hub import get_token
     from huggingface_hub.utils import validate_repo_id
@@ -179,16 +202,18 @@ class TrainerConfig:
 trconf = TrainerConfig()
 
 
-if args.resume is None:
-    train_logger.info(f"Initialization seed: {args.seed}")
+if resuming:
+    train_logger.info(
+        f"Preparing checkpoint restore from {args.resume or args.resume_hf}"
+    )
 else:
-    train_logger.info(f"Preparing checkpoint restore from {args.resume}")
+    train_logger.info(f"Initialization seed: {args.seed}")
 
 m, optimizer, weight_decay_param_count = create_training_state(
     config,
     mesh,
     seed=args.seed,
-    abstract=args.resume is not None,
+    abstract=resuming,
     max_lr=trconf.max_lr,
     warmup_steps=trconf.warmup_steps,
     max_grad_norm=trconf.max_grad_norm,
@@ -224,13 +249,21 @@ make_loaders = partial(
 )
 if args.max_cached_shards is not None:
     train_logger.info(f"Training shard cache limit: {args.max_cached_shards}")
-if args.resume is None:
-    train_dl, val_dl = make_loaders()
-else:
-    step, train_dl, val_dl = restore_training_with_loaders(
-        args.resume.resolve(), m, optimizer, trconf, mesh, make_loaders
+if resuming:
+    checkpoint_source = (
+        remote_checkpoint(
+            args.hf_repo, args.resume_hf, args.resume_step, staging_dir=output_dir
+        )
+        if args.resume_hf is not None
+        else nullcontext((args.resume.resolve(), args.resume_step))
     )
-    train_logger.info(f"Restored step {step} from {args.resume}")
+    with checkpoint_source as (directory, selected):
+        step, train_dl, val_dl = restore_training_with_loaders(
+            directory, m, optimizer, trconf, mesh, make_loaders, step=selected
+        )
+    train_logger.info(f"Restored step {step} from {args.resume or args.resume_hf}")
+else:
+    train_dl, val_dl = make_loaders()
 
 train_logger.info(
     f"Verified {config.n_experts} experts per layer across {num_devices} devices "
