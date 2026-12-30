@@ -288,12 +288,12 @@ with (
             batch, target = train_dl()
             batch = jax.device_put(batch.squeeze(), data_sharding)
             target = jax.device_put(target.squeeze(), data_sharding)
-            avg_loss, logits_loss, load_balance_loss, z_loss, routing = step_fn(
-                m, optimizer, batch, target, return_routing=True
-            )
+            log_step = (step + 1) % trconf.print_interval == 0
+            result = step_fn(m, optimizer, batch, target, return_routing=log_step)
             step += 1  # Python-side counter, no sync
 
-            if step % trconf.print_interval == 0:
+            if log_step:
+                avg_loss, logits_loss, load_balance_loss, z_loss, routing = result
                 # Only sync with device when printing
                 jax.block_until_ready(avg_loss)
 

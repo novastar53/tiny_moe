@@ -62,13 +62,14 @@ class CheckpointTests(unittest.TestCase):
         optimizer = nnx.Optimizer(model, self.tx, wrt=nnx.Param)
         return Run(model, optimizer, self.trainer, Tokens("train"), Tokens("val"))
 
-    def update(self, run: Run):
+    def update(self, run: Run, *, return_routing: bool = False):
         x, y = run.train()
         return step_fn(
             run.model,
             run.optimizer,
             jax.device_put(x[0], self.sharding),
             jax.device_put(y[0], self.sharding),
+            return_routing=return_routing,
         )
 
     def assert_same_state(self, original, restored):
@@ -82,6 +83,17 @@ class CheckpointTests(unittest.TestCase):
             np.testing.assert_array_equal(a, b)
         self.assertEqual(original.train.cursor(), restored.train.cursor())
         self.assertEqual(original.val.cursor(), restored.val.cursor())
+
+    def test_routing_diagnostics_preserve_losses_and_updates(self):
+        regular = self.make_run(11)
+        logged = self.make_run(11)
+        for _ in range(3):
+            losses = self.update(regular)
+            *logged_losses, routing = self.update(logged, return_routing=True)
+            self.assertEqual(len(losses), 4)
+            self.assertIn("overflow", routing)
+            np.testing.assert_array_equal(losses, logged_losses)
+            self.assert_same_state(regular, logged)
 
     def test_consecutive_donated_steps_match_undonated_steps(self):
         reference_step = nnx.jit(
