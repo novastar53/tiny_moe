@@ -268,22 +268,23 @@ def run_validation(model, val_dataloader, data_sharding, num_batches: int = 50):
     Returns:
         Tuple of (avg_loss, avg_logits_loss)
     """
-    # Disable noise and aux losses for validation
-    model.train(add_noise=False, load_balance_loss=False, z_loss=False)
-    total_loss = 0.0
-    total_logits_loss = 0.0
+    if num_batches < 1:
+        raise ValueError("num_batches must be positive")
 
+    # NNX clones the module structure while sharing the immutable JAX arrays.
+    eval_model = nnx.clone(model)
+    eval_model.eval(add_noise=False, load_balance_loss=False, z_loss=False)
+    totals = jnp.zeros(2, dtype=jnp.float32)
     for _ in range(num_batches):
         batch, target = val_dataloader()
-        batch = jax.device_put(batch.squeeze(), data_sharding)
-        target = jax.device_put(target.squeeze(), data_sharding)
-        loss, logits_loss = compute_val_loss(model, batch, target)
-        total_loss += loss.item()
-        total_logits_loss += logits_loss.item()
+        if batch.ndim == 3:
+            batch, target = batch.squeeze(axis=0), target.squeeze(axis=0)
+        batch = jax.device_put(batch, data_sharding)
+        target = jax.device_put(target, data_sharding)
+        totals += jnp.stack(compute_val_loss(eval_model, batch, target))
 
-    # Re-enable training mode
-    model.train(add_noise=False, load_balance_loss=True, z_loss=True)
-    return total_loss / num_batches, total_logits_loss / num_batches
+    loss, logits_loss = jax.device_get(totals / num_batches)
+    return float(loss), float(logits_loss)
 
 
 def make_weight_decay_mask(params: nnx.State) -> nnx.State:

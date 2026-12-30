@@ -14,7 +14,8 @@ import numpy as np
 from config import Config
 from dataloader import BIN_HEADER_SIZE, BIN_MAGIC_NUMBER, HuggingfaceDataLoader
 from eval import evaluate, main
-from utils import create_sharded_model, run_validation
+from tests.fixtures import Tokens
+from utils import compute_val_loss, create_sharded_model, run_validation
 
 
 class EvaluationTests(unittest.TestCase):
@@ -50,6 +51,55 @@ class EvaluationTests(unittest.TestCase):
         with self.shard.open("xb") as f:
             header.tofile(f)
             data.tofile(f)
+
+    def test_validation_matches_host_average_with_one_transfer(self):
+        spec = jax.sharding.NamedSharding(self.mesh, self.config.expert_partition_spec)
+        reference = Tokens("val")
+        loader = Tokens("val")
+        self.model.eval(add_noise=False, load_balance_loss=False, z_loss=False)
+        with self.mesh:
+            losses = []
+            for _ in range(50):
+                x, y = reference()
+                pair = compute_val_loss(
+                    self.model, jax.device_put(x[0], spec), jax.device_put(y[0], spec)
+                )
+                losses.append([value.item() for value in pair])
+
+            self.model.train(add_noise=True, load_balance_loss=True, z_loss=True)
+            with patch("utils.jax.device_get", wraps=jax.device_get) as transfer:
+                actual = run_validation(self.model, loader, spec, num_batches=50)
+            transfer.assert_called_once()
+            self.assertEqual(transfer.call_args.args[0].shape, (2,))
+        self.assertEqual(loader.cursor(), reference.cursor())
+        np.testing.assert_allclose(actual, np.mean(losses, axis=0), rtol=1e-6)
+        self.assertTrue(all(isinstance(value, float) for value in actual))
+
+    def test_validation_preserves_model_state(self):
+        self.model.train(
+            add_noise=True, load_balance_loss=True, z_loss=False, remat_experts=False
+        )
+        spec = jax.sharding.NamedSharding(self.mesh, self.config.expert_partition_spec)
+        graph, state = nnx.split(self.model)
+
+        def assert_unchanged():
+            current_graph, current_state = nnx.split(self.model)
+            self.assertEqual(graph, current_graph)
+            for before, after in zip(
+                jax.tree.leaves(state), jax.tree.leaves(current_state), strict=True
+            ):
+                self.assertIs(before, after)
+
+        with self.mesh:
+            run_validation(self.model, Tokens("val"), spec, num_batches=2)
+            assert_unchanged()
+            with self.assertRaisesRegex(ValueError, "num_batches"):
+                run_validation(self.model, Tokens("val"), spec, num_batches=0)
+            x, y = Tokens("val")()
+            batches = iter([(x[0], y[0])])
+            with self.assertRaises(StopIteration):
+                run_validation(self.model, batches.__next__, spec, num_batches=2)
+            assert_unchanged()
 
     def test_matches_training_cross_entropy_and_repeats_from_start(self):
         loader = HuggingfaceDataLoader(
