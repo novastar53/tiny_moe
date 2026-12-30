@@ -107,6 +107,15 @@ class Attention(nnx.Module):
         k = self.k_norm(k)
 
         implementation = self.config.sdpa_implementation
+        local_window = None
+        if (
+            implementation in ("flash_attn_jax", "cudnn")
+            and jax.default_backend() != "gpu"
+        ):
+            # A GPU checkpoint can be restored on CPU. Keep its attention pattern.
+            if implementation == "flash_attn_jax":
+                local_window = tuple(T if w < 0 else w for w in self.config.window_size)
+            implementation = "xla"
 
         match implementation:
             case "cudnn" | "xla":
@@ -118,6 +127,7 @@ class Attention(nnx.Module):
                     bias=None,
                     is_causal=True,
                     implementation=implementation,
+                    local_window_size=local_window,
                 )
             case "flash_attn_jax":
                 from flash_attn_jax import flash_mha
@@ -167,7 +177,9 @@ if __name__ == "__main__":
     sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     from config import Config
 
-    config = Config(n_embed=8, n_head=4, n_kv_head=2)
+    config = Config(
+        block_size=128, n_embed=8, n_head=4, n_kv_head=2, sdpa_implementation="xla"
+    )
     B, T = 16, config.block_size
     rngs = nnx.Rngs(0)
     attn = Attention(config, rngs)

@@ -140,14 +140,17 @@ class MoE(nnx.Module):
         return jax.lax.with_sharding_constraint(x.swapaxes(0, axis), spec)
 
     def expert_capacity(self, length: int) -> int:
+        """Size the dispatch buffer without changing routing as a prefix grows."""
+        # Growing the prefix must never revive previously dropped routes.
         capacity = int(
             self.config.expert_load_factor
             * self.config.expert_top_k
-            * max(1, length / self.config.n_experts)
+            * max(1, self.config.block_size / self.config.n_experts)
         )
         if capacity < 1:
             raise ValueError("Expert capacity must be at least one")
-        return capacity
+        # Top-k selects each expert at most once per token.
+        return min(length, capacity)
 
     def route(self, gate_probs):
         top_k_probs, expert_indices = jax.lax.top_k(
@@ -275,7 +278,7 @@ if __name__ == "__main__":
     sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     from config import Config
 
-    config = Config()
+    config = Config(block_size=128, n_embed=64, n_glu_hidden=128)
     B, T = 16, config.block_size
     rngs = nnx.Rngs(default=0, gate_noise=1)
 

@@ -127,8 +127,7 @@ if __name__ == "__main__":
         n_kv_head=2,
         vocab_size=512,
         block_size=256,
-        moe_bias=True,
-        expert_load_factor=1.25,
+        sdpa_implementation="xla",
     )
     mesh = jax.sharding.Mesh(jax.devices(), ["devices"])
     print(f"{mesh.size} {jax.default_backend()} devices, synthetic XLA attention")

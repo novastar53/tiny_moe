@@ -3,6 +3,7 @@ import os
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import cached_property
 from pathlib import Path
 from typing import List
 
@@ -35,8 +36,6 @@ class BaseDataLoader(ABC):
         start_shard_pos: int = 0,
     ):
         # Common initialization
-        self.enc = tiktoken.get_encoding("gpt2")
-        self.eot = self.enc._special_tokens["<|endoftext|>"]
         self.B = batch_size
         self.T = block_size
         self.D = device_rank
@@ -63,6 +62,15 @@ start shard:    {start_shard}
 start pos:      {start_shard_pos}
 ------------------------"""
             )
+
+    @cached_property
+    def enc(self) -> tiktoken.Encoding:
+        # Reading pretokenized shards must also work without a tokenizer cache.
+        return tiktoken.get_encoding("gpt2")
+
+    @property
+    def eot(self) -> int:
+        return self.enc.eot_token
 
     def cursor(self) -> dict:
         return {

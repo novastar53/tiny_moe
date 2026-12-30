@@ -1,12 +1,17 @@
 """Atomic training snapshots. Each writer owns a new run directory."""
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
 import flax.nnx as nnx
 import jax
+import jax.numpy as jnp
 import orbax.checkpoint as ocp
+
+from config import Config
 
 
 def new_checkpoints(directory: Path) -> ocp.CheckpointManager:
@@ -20,10 +25,16 @@ def new_checkpoints(directory: Path) -> ocp.CheckpointManager:
     )
 
 
+def model_config_dict(config: Config) -> dict:
+    """Use the same representation for metadata and compatibility checks."""
+    return json.loads(json.dumps(asdict(config), default=str))
+
+
 def _config(model, trainer) -> dict:
-    # Normalize tuples, dtype and PartitionSpec for JSON metadata comparisons.
-    config = {"model": asdict(model.config), "trainer": asdict(trainer)}
-    return json.loads(json.dumps(config, default=str))
+    return {
+        "model": model_config_dict(model.config),
+        "trainer": json.loads(json.dumps(asdict(trainer), default=str)),
+    }
 
 
 def _encode_key(x):
@@ -35,6 +46,8 @@ def _encode_key(x):
 
 def _decode_key(template, x):
     if jax.dtypes.issubdtype(template.dtype, jax.dtypes.prng_key):
+        if isinstance(template, jax.ShapeDtypeStruct):
+            template = jnp.empty((), dtype=template.dtype)
         return jax.random.wrap_key_data(x, impl=jax.random.key_impl(template))
     return x
 
@@ -64,29 +77,78 @@ def save_training(manager, model, optimizer, trainer, train_dl, val_dl) -> None:
     manager.wait_until_finished()
 
 
-def restore_training(
-    directory: Path, model, optimizer, trainer, train_dl, val_dl, mesh
-) -> int:
+@contextmanager
+def open_checkpoint(
+    directory: Path, step: int | None = None, *, model_only: bool = False
+) -> Iterator[tuple[ocp.CheckpointManager, int, dict]]:
+    """Open a completed snapshot read-only, including version-1 defaults."""
+    if step is not None and (type(step) is not int or step < 0):
+        raise ValueError("Checkpoint step must be a nonnegative integer")
     if not directory.is_dir():
         raise FileNotFoundError(directory)
     options = ocp.CheckpointManagerOptions(read_only=True, create=False)
-    # Register before inspecting metadata, which runs before restore().
     registry = ocp.DefaultCheckpointHandlerRegistry()
-    registry.add("default", ocp.args.StandardRestore, ocp.StandardCheckpointHandler)
+    if model_only:
+        # StandardRestore cannot select a subtree of the combined snapshot.
+        registry.add("default", ocp.args.PyTreeRestore, ocp.PyTreeCheckpointHandler)
+    else:
+        registry.add("default", ocp.args.StandardRestore, ocp.StandardCheckpointHandler)
     with ocp.CheckpointManager(
         directory, options=options, handler_registry=registry
     ) as manager:
-        step = manager.latest_step()
         if step is None:
-            raise ValueError(f"No completed training checkpoint in {directory}")
+            step = manager.latest_step()
+            if step is None:
+                raise ValueError(f"No completed training checkpoint in {directory}")
+        elif step not in manager.all_steps():
+            raise FileNotFoundError(f"No completed step {step} in {directory}")
         metadata = manager.metadata(step).custom_metadata
         if not metadata or metadata.get("version") != 1:
             raise ValueError("Unsupported training checkpoint format")
+        config = metadata.get("config")
+        saved = config.get("model") if isinstance(config, dict) else None
+        if not isinstance(saved, dict):
+            raise ValueError("Missing checkpoint model configuration")
         # Older version-1 runs always used summed losses and additive values.
-        saved = metadata["config"]
-        saved["model"].setdefault("aux_loss_reduction", "sum")
-        saved["model"].setdefault("value_residual_mode", "additive")
-        if saved != _config(model, trainer):
+        saved.setdefault("aux_loss_reduction", "sum")
+        saved.setdefault("value_residual_mode", "additive")
+        yield manager, step, metadata
+
+
+def restore_model_state(
+    manager: ocp.CheckpointManager,
+    step: int,
+    model: nnx.Module,
+    mesh: jax.sharding.Mesh,
+) -> None:
+    """Populate an abstract NNX model without reading optimizer arrays."""
+    template = nnx.state(model)
+    encoded = jax.eval_shape(lambda s: jax.tree.map(_encode_key, s), template)
+    shardings = nnx.get_named_sharding(encoded, mesh)
+    target = jax.tree.map(
+        lambda x, sharding: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding),
+        encoded,
+        shardings,
+    )
+    # Orbax matches partial restores by serialized paths, including NNX .value.
+    item = ocp.tree.serialize_tree({"model": target})
+    restored = manager.restore(
+        step,
+        args=ocp.args.PyTreeRestore(
+            item=item,
+            restore_args=ocp.checkpoint_utils.construct_restore_args(item),
+            partial_restore=True,
+        ),
+    )
+    state = ocp.tree.deserialize_tree(restored["model"], target)
+    nnx.update(model, jax.tree.map(_decode_key, template, state))
+
+
+def restore_training(
+    directory: Path, model, optimizer, trainer, train_dl, val_dl, mesh
+) -> int:
+    with open_checkpoint(directory) as (manager, step, metadata):
+        if metadata["config"] != _config(model, trainer):
             raise ValueError("Checkpoint model or trainer configuration mismatch")
 
         def restore_target(x):

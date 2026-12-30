@@ -1,27 +1,34 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
+import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec
 
 
+def _default_attention() -> Literal["flash_attn_jax", "xla"]:
+    return "flash_attn_jax" if jax.default_backend() == "gpu" else "xla"
+
+
 @dataclass(eq=True, unsafe_hash=True)
 class Config:
+    """Production architecture shared by training, evaluation and generation."""
+
     name: str = "Tiny_MoE"
     dtype: jnp.dtype = jnp.bfloat16
     vocab_size: int = 50304
-    block_size: int = 128
-    n_layer: int = 4
-    n_embed: int = 576
-    n_glu_hidden: int = 1536
-    n_head: int = 9
-    n_kv_head: int = 3
+    block_size: int = 4096
+    n_layer: int = 30
+    n_embed: int = 672
+    n_glu_hidden: int = 2048
+    n_head: int = 12
+    n_kv_head: int = 4
     n_experts: int = 8
     init_stddev: float = 0.02
-    expert_load_factor: float = 2.5
+    expert_load_factor: float = 1.25
     aux_loss_coeff: float = 0.01  # Legacy alias for load_balance_loss_coeff
-    moe_bias: bool = False
+    moe_bias: bool = True
     mlp_bias: bool = False
     attention_bias: bool = False
     load_balance_loss_coeff: float = 1e-2
@@ -32,13 +39,10 @@ class Config:
     expert_partition_spec: PartitionSpec = PartitionSpec(
         "devices",
     )
-    sdpa_implementation: Literal["xla", "cudnn", "flash_attn_jax", "slow"] = (
-        "xla"  # self-attention kernel implementation
+    sdpa_implementation: Literal["xla", "cudnn", "flash_attn_jax", "slow"] = field(
+        default_factory=_default_attention
     )
-    window_size: tuple[int, int] = (
-        -1,
-        -1,
-    )  # sliding window attention (-1, -1) = full attention
+    window_size: tuple[int, int] = (512, 0)  # (left, right) for Flash Attention
     value_residual_init: float = 0.5  # Initial lambda for value residual
     logit_softcap: float = (
         30.0  # Softcap for logits before cross entropy (0 to disable)

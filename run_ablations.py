@@ -111,8 +111,7 @@ def run(output: Path, steps: int, seeds: list[int], variants: list[str]) -> None
         n_glu_hidden=64,
         n_head=4,
         n_kv_head=2,
-        moe_bias=True,
-        expert_load_factor=1.25,
+        sdpa_implementation="xla",
     )
     batches(data, steps, seeds[0])
     with mesh, output.open("x", newline="", encoding="utf-8") as f:

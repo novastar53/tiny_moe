@@ -11,8 +11,13 @@ from modules.moe import MoE
 
 class MoETests(unittest.TestCase):
     def test_causal_overflow(self):
-        config = Config(n_embed=8, n_glu_hidden=8, expert_load_factor=1.25)
+        config = Config(
+            n_embed=8, n_glu_hidden=8, block_size=4096, expert_load_factor=1.25
+        )
         layer = MoE(config, nnx.Rngs(default=2, gate_noise=5))
+        self.assertEqual(layer.expert_capacity(4096), 1280)
+        self.assertEqual(layer.expert_capacity(2048), 1280)
+        self.assertEqual(layer.expert_capacity(4), 4)
         layer.router_gate.kernel.value = jnp.eye(8)
         for weight in (layer.w_fc, layer.w_gate, layer.w_proj):
             weight.value = jnp.tile(jnp.eye(8), (8, 1, 1))
@@ -43,6 +48,7 @@ class MoETests(unittest.TestCase):
                     n_embed=8,
                     n_glu_hidden=8,
                     dtype=jnp.float32,
+                    block_size=16,
                     expert_top_k=k,
                     expert_load_factor=1.0,
                     moe_bias=True,
@@ -135,6 +141,7 @@ class MoETests(unittest.TestCase):
                     config = Config(
                         n_embed=8,
                         n_glu_hidden=8,
+                        block_size=8,
                         expert_top_k=k,
                         expert_load_factor=1.0,
                     )

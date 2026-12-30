@@ -16,7 +16,6 @@ from matplotlib import pyplot as plt
 import numpy as np
 import jax
 from jax.sharding import Mesh, PartitionSpec, NamedSharding
-import jax.numpy as jnp
 import flax
 import flax.nnx as nnx
 import optax
@@ -69,11 +68,12 @@ print(f"Jax Version: {jax.__version__}")
 print(f"Flax Version: {flax.__version__}")
 
 # Set up logging
+config = Config(**ABLATIONS[args.ablation])
 output_dir = Path("training_runs").absolute()
 timestamp = datetime.now().strftime("%Y%m%d")
 random_code = generate_readable_code()
 run_name = f"run_{timestamp}_{random_code}"
-log_dir = output_dir / "Tiny_MoE" / "logs"
+log_dir = output_dir / config.name / "logs"
 log_dir.mkdir(parents=True, exist_ok=True)
 train_logger = setup_logging(log_dir, f"output_{run_name}")
 train_logger.info(f"Run: {run_name}")
@@ -116,26 +116,6 @@ jax.config.update("jax_default_matmul_precision", "BF16_BF16_F32")
 
 rngs = nnx.Rngs(default=jax.random.key(args.seed), gate_noise=jax.random.key(42))
 
-config = Config(
-    name="Tiny_MoE",
-    dtype=jnp.bfloat16,
-    vocab_size=50304, #49152,
-    n_layer=30,
-    block_size=4096,
-    n_head=12,
-    n_kv_head=4,
-    n_embed=672,
-    n_glu_hidden=2048,
-    moe_bias=True,
-    mlp_bias=False,
-    attention_bias=False,
-    **ABLATIONS[args.ablation],
-    expert_load_factor=1.25,
-    ln_epsilon=1e-5,
-    logit_softcap=30.0,
-    sdpa_implementation="flash_attn_jax" if device == "gpu" else "xla",
-    window_size=(512, 0),  # sliding window attention (-1, -1) = full attention
-)
 train_logger.info(f"Ablation: {args.ablation} | initialization seed: {args.seed}")
 train_logger.info(f"Model config:\n{pformat(config)}")
 
@@ -154,9 +134,9 @@ train_logger.info(f"Replicated Parameter Count: {total_params - moe_params:,}")
 @dataclass
 class TrainerConfig:
     num_tokens: int = int(100e9)
-    num_tokens_per_batch: int = 2**15 * num_devices #2**20 = 1.0 million
     mB: int = 8 * num_devices
     T: int = config.block_size
+    num_tokens_per_batch: int = mB * T
     max_steps: int = int(num_tokens // num_tokens_per_batch)
     max_lr: float = 8e-3
     min_lr: float = max_lr * 0.1

@@ -29,8 +29,11 @@ connections. The input embedding also serves as the output projection.
   queries and keys. RoPE angles are computed in FP32 so adjacent positions
   remain distinct in long sequences. Later layers can reuse first-layer values.
 - [Routing](modules/moe.py) selects two of eight experts per token by default.
-  Each sequence has its own capacity per expert. Processing tokens in sequence
-  order prevents later tokens from taking slots away from earlier ones.
+  Each sequence gets a fixed budget per expert based on `block_size`. The
+  router assigns slots in token order, so extending a prompt preserves earlier
+  routing decisions. With the 4,096-token training configuration, each expert
+  can accept 1,280 tokens per sequence. Short prompts allocate at most one
+  slot per input token per expert.
   Dropped routes contribute zero. Surviving routes retain their router weights.
 - Each expert applies a gated MLP with a squared ReLU activation. The model
   shards experts across devices and distributes sequences across the batch.
@@ -50,9 +53,13 @@ before Python starts.
 
 ## Training
 
-[train.py](train.py) configures 30 layers, width 672, 12 query heads, four
-key/value heads and a context length of 4,096. It downloads missing GPT-2
-tokenized shards from `kjj0/fineweb100B-gpt2` into
+[config.py](config.py) defines the architecture shared by training, evaluation
+and generation. The production model has 30 layers, width 672, 12 query heads,
+four key/value heads and a context length of 4,096. It uses Flash Attention
+on GPU and XLA elsewhere. Training presets override only the selected experiment
+settings.
+
+[train.py](train.py) downloads missing GPT-2 tokenized shards from `kjj0/fineweb100B-gpt2` into
 `datasets/fineweb-edu/fineweb100B`. For a short local run, use the
 [byte-level pilot](#auxiliary-loss-and-value-residual-ablations).
 
@@ -60,8 +67,8 @@ tokenized shards from `kjj0/fineweb100B-gpt2` into
 python train.py
 ```
 
-For standalone evaluation and text generation, see [eval.py](eval.py) and
-[generate.py](generate.py). These scripts have their own checkpoint settings.
+Use the same training checkpoint to [evaluate the model](#evaluate-a-checkpoint)
+or [generate text](#generate-text).
 
 ### Losses and routing diagnostics
 
@@ -134,6 +141,53 @@ via `--ablation` and an initialization seed via `--seed`. Resume with the
 original preset. Checkpoints created before these options use summed losses
 and additive residuals.
 
+### GPU smoke test with rex
+
+[remote.toml](remote.toml) runs [gpu_smoke.py](gpu_smoke.py) by default.
+It requests one idle CUDA GPU and uses the locked CUDA dependencies. The
+resource thresholds are initial estimates for this test. A passing result
+does not establish that the full 30-layer training batch fits.
+
+The test uses two layers and one synthetic 4,096-token sequence per GPU.
+It keeps the production BF16 compute, 56-dimensional heads, Flash Attention
+window, experts and vocabulary. Two forward and backward passes exercise
+the training loss and AdamW updates with a short warmup. The test fails on
+CPU fallback, invalid expert partition counts, non-finite losses or weights,
+a stalled optimizer, or unchanged first-layer output projections. It reads
+no FineWeb shards and creates no checkpoints. No Hugging Face token is needed.
+
+Use [rex 0.2.0](https://github.com/novastar53/remote-experiment-runner)
+on the controller. Run `rex doctor` to check local tools. The x86-64 Linux
+SSH worker needs Python 3.11+, uv, Git, tmux, rsync 3, `nvidia-smi` and a
+driver compatible with CUDA 12. Replace `gpu-server` with the
+SSH alias and choose a fresh run ID. Rex checks out the remote Git revision.
+Ensure it contains the smoke test, model changes and `uv.lock`. The default
+ref is `main`. Add `--ref COMMIT_SHA` to select a different pushed revision.
+
+```bash
+rex requirements --config remote.toml
+rex start --config remote.toml --host gpu-server --run-id tiny-moe-smoke-001 --dry-run
+rex match --config remote.toml --host gpu-server
+rex start --config remote.toml --host gpu-server --run-id tiny-moe-smoke-001
+rex stream tiny-moe-smoke-001
+rex status tiny-moe-smoke-001 --json
+rex pull tiny-moe-smoke-001 --json
+```
+
+Before releasing the worker, check the pull's `snapshot.run_id`,
+`snapshot.state` (`completed`) and `snapshot.final` (`true`). Open
+`artifacts/gpu_smoke.json` under the exact `directory` returned by the pull.
+Check that the report has the same run ID and `"status": "passed"`.
+The report includes devices, model settings, losses, overflow and step times.
+Times include JAX compilation and are unsuitable for throughput comparisons.
+
+To run directly on a CUDA worker after installing the CUDA dependencies,
+use a fresh output directory. Adjust `--layers` to test a different depth.
+
+```bash
+python gpu_smoke.py --layers 2 --output-dir /tmp/tiny-moe-smoke-001
+```
+
 ### Profiling expert memory and communication
 
 Use `python train.py --remat-experts` to recompute expert MLP activations
@@ -201,6 +255,93 @@ AdamW state, and both dataset cursors. Use the same model and trainer
 configuration, device count, and dataset shards. A resumed run gets a fresh
 log and checkpoint directory. The source run stays intact. Older standalone
 model or optimizer files do not contain enough state for this command.
+
+### Load a trained model for inference
+
+Pass a run's checkpoint directory to [inference.py](inference.py). The loader
+opens the latest completed step read-only. Use `step=10000` to select a
+specific retained step. Only model state is restored. The optimizer and
+training data are unnecessary.
+
+```python
+import jax.numpy as jnp
+from inference import get_logits, get_tokenizer, load_model
+
+model = load_model("training_runs/Tiny_MoE/checkpoints/RUN_NAME")
+tokenizer = get_tokenizer()
+tokens = jnp.array([tokenizer.encode("A wise king")], dtype=jnp.int32)
+logits = get_logits(model, tokens)
+```
+
+The loader checks the architecture against `Config()`, keeps the saved value
+residual mode and disables router noise and auxiliary losses. The device count
+may change if it divides the number of experts. Flash Attention checkpoints
+use windowed XLA attention on CPU. `get_logits` returns raw scores for every
+position and vocabulary entry, before softcapping or sampling. The GPT-2
+tokenizer may download its encoding on first use.
+
+### Evaluate a checkpoint
+
+[eval.py](eval.py) scores the latest completed step on the FineWeb validation
+shard. Replace `RUN_NAME` with the run directory printed during training.
+Pass `--step` to select a specific retained step.
+
+```bash
+python eval.py \
+    --checkpoint training_runs/Tiny_MoE/checkpoints/RUN_NAME \
+    --num-batches 50 --batch-size 8 \
+    --output validation.csv
+```
+
+Each run starts at token zero of `fineweb_val_000000.bin`. Use `--data-dir`
+to change the default directory (`datasets/fineweb-edu/fineweb100B`) and
+`--no-download` to require a local shard. Keep the global batch size and
+batch count fixed when comparing steps. Like training, each batch consumes
+one extra token for the shifted targets. The evaluator rejects requests
+that would repeat tokens by wrapping around the shard.
+
+With the default context of 4,096 tokens, the command above scores 1,638,400
+targets. The CSV records the restored step and validation settings. Its
+`all` row reports mean cross-entropy in nats per token and perplexity
+(`exp(mean cross-entropy)`). Scoring uses training's chunked, softcapped
+vocabulary projection and excludes auxiliary losses.
+
+The summary and per-layer rows include the
+[routing diagnostics](#losses-and-routing-diagnostics) and `utilization_i`,
+expert i's share of all accepted routes in that row. Choose a fresh output
+path or omit `--output` for a timestamped CSV in the current directory.
+
+### Generate text
+
+Replace `RUN_NAME` with the run directory printed during training. This command
+prints one sequence including the prompt. It stops at the GPT-2 end-of-text
+token or after 128 new tokens, whichever comes first.
+
+```bash
+python generate.py \
+    --checkpoint training_runs/Tiny_MoE/checkpoints/RUN_NAME \
+    --prompt "A wise king" \
+    --max-new-tokens 128 \
+    --temperature 0.8 --top-k 50 --top-p 0.95 --seed 1337
+```
+
+Use `--step` to choose a retained step. Use `--temperature 0` for greedy
+decoding. For sampling, top-k runs first and top-p uses the remaining
+probability distribution. Use `--top-k 0` or `--top-p 1` to disable each
+filter. Sampling excludes the 47 padded vocabulary entries.
+
+In Python, reuse a model returned by `load_model` across prompts.
+
+```python
+from generate import generate_text
+
+print(generate_text(model, "A wise king", max_new_tokens=64, temperature=0))
+```
+
+The prompt must be nonempty and fit within the model context together with
+the requested new tokens. The decoder pads to this total length to reuse a
+compiled forward pass. It projects only the current position to vocabulary
+scores and recomputes hidden states each step. There is no KV cache yet.
 
 ### Learning Rate Schedule
 

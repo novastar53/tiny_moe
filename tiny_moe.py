@@ -125,7 +125,16 @@ if __name__ == "__main__":
 
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
 
-    config = Config()
+    config = Config(
+        vocab_size=256,
+        block_size=128,
+        n_layer=2,
+        n_embed=64,
+        n_glu_hidden=128,
+        n_head=4,
+        n_kv_head=2,
+        sdpa_implementation="xla",
+    )
     mesh = jax.sharding.Mesh(jax.devices(), ["devices"])
     sharding = jax.sharding.NamedSharding(mesh, config.expert_partition_spec)
 

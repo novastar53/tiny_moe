@@ -1,0 +1,31 @@
+schema_version = 1
+
+[project]
+name = "tiny-moe"
+repository = "https://github.com/novastar53/tiny_moe.git"
+ref = "main"
+
+[environment]
+setup = [["uv", "sync", "--locked", "--extra", "cuda"]]
+
+# Initial screening thresholds for the two-layer smoke test, not training.
+[resources]
+gpu_count = 1
+requires_cuda = true
+require_idle_gpus = true
+min_vram_gib = 12
+min_ram_gib = 8
+min_disk_gib = 20
+checks = [
+    ["@python", "-c", "import jax; from flash_attn_jax import flash_mha; print(jax.devices('gpu'))"],
+]
+
+[run]
+command = ["@python", "-u", "gpu_smoke.py", "--output-dir", "@artifacts"]
+
+[run.env]
+JAX_PLATFORMS = "cuda"
+XLA_PYTHON_CLIENT_PREALLOCATE = "false"
+
+[artifacts]
+include = ["artifacts/gpu_smoke.json"]
