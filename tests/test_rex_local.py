@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # developer's working tree, local datasets, credentials or previous runs.
 SOURCES = """
     remote.toml uv.lock config.py utils.py dataloader.py shard_cache.py
-    logging_config.py model_sharding.py tiny_moe.py train.py gpu_smoke.py
+    hf_auth.py logging_config.py model_sharding.py tiny_moe.py train.py gpu_smoke.py
     modules/__init__.py modules/attn.py modules/glu.py modules/moe.py modules/rope.py
     training_checkpoint.py training_checks.py training_timing.py
     checkpoint_download.py checkpoint_files.py checkpoint_upload.py checkpoint_recovery.py
@@ -92,6 +92,10 @@ class LocalRexTests(unittest.TestCase):
         base = ["--host", "local", "--config", str(self.repo / "remote.toml")]
         if mode == "recovery":
             base.extend(["--profile", "recovery"])
+            # Simulate a Pod where the noninteractive SSH session skips .bashrc.
+            (self.work / "rp_environment").write_text(
+                'export RUNPOD_HF_TOKEN="hf_rex_fixture"\n'
+            )
         options = {
             "project.repository": self.repo.as_uri(),
             "remote.root": str(self.work / "worker"),
@@ -144,6 +148,7 @@ class LocalRexTests(unittest.TestCase):
             stream.stderr[-3000:],
         )
         if mode == "recovery":
+            self.assertNotIn("hf_rex_fixture", stream.stdout + stream.stderr)
             self.assertIn("Learning Rate Schedule Statistics", stream.stdout)
             self.assertIn("model arrays against uninterrupted training", stream.stdout)
             self.assertIn(
@@ -164,6 +169,12 @@ class LocalRexTests(unittest.TestCase):
         self.assertEqual(
             directory.resolve(strict=True), dest / run_id / snapshot["snapshot"]
         )
+        for name in snapshot["files"]:
+            path = directory / name
+            self.assertTrue(path.is_relative_to(directory) and path.resolve() == path)
+            self.assertTrue(path.is_file())
+            self.assertLess(path.stat().st_size, 2**20)
+            self.assertNotIn(b"hf_rex_fixture", path.read_bytes(), name)
         report = directory / key
         self.assertEqual(report.resolve(strict=True), report)
         self.assertEqual(list(report.parent.iterdir()), [report])

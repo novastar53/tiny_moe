@@ -302,6 +302,19 @@ to an existing model repository. Keep tokens out of `remote.toml` and
 `--set` because rex records the configuration. Replace `OWNER/NAME` below.
 The inner quotes are required for TOML string values.
 
+For RunPod, save a repo-scoped write token as a [RunPod secret](https://docs.runpod.io/pods/templates/secrets)
+named `HF_TOKEN`. At Pod creation, bind it in the **Pod template** as
+`RUNPOD_HF_TOKEN={{ RUNPOD_SECRET_HF_TOKEN }}`. Use the same binding for
+`train` and `recovery`. Smoke tests and benchmarks need no token.
+
+An existing `HF_TOKEN` or Hugging Face login takes precedence. If the SSH
+session lacks credentials, Tiny MoE checks `RUNPOD_HF_TOKEN` and then the
+literal `HF_TOKEN` or `RUNPOD_HF_TOKEN` assignment in
+[`/etc/rp_environment`](https://github.com/runpod/containers/blob/main/container-template/start.sh).
+It sets `HF_TOKEN` in the training process without sourcing shell code or
+writing a token cache. If a custom image omits that file, expose the token
+to the SSH user or run `hf auth login` on the worker.
+
 ```bash
 rex match --config remote.toml --profile train --host gpu-server
 rex start --config remote.toml --profile train --host gpu-server \

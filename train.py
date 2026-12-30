@@ -129,17 +129,17 @@ if args.resume_step is not None:
     if args.resume_step < 0:
         parser.error("--resume-step must be nonnegative")
 if args.hf_repo is not None:
-    from huggingface_hub import get_token
     from huggingface_hub.utils import validate_repo_id
+
+    from hf_auth import configure_hf_auth
 
     try:
         validate_repo_id(args.hf_repo)
+        if "/" not in args.hf_repo:
+            parser.error("--hf-repo requires OWNER/NAME")
+        configure_hf_auth()
     except ValueError as error:
         parser.error(str(error))
-    if "/" not in args.hf_repo:
-        parser.error("--hf-repo requires OWNER/NAME")
-    if not get_token():
-        parser.error("--hf-repo requires HF_TOKEN or a Hugging Face login")
 if args.max_cached_shards is not None and args.max_cached_shards < 1:
     parser.error("--max-cached-shards must be a positive integer")
 

@@ -62,6 +62,7 @@ def train(args: list[str]) -> Path:
     config = Mock(default_remat_experts=True, side_effect=tiny_config)
     with (
         checkpoint_hub(api, files),
+        patch("hf_auth.RUNPOD_ENV", Path.home() / "rp_environment"),
         patch.dict("sys.modules", {"huggingface_hub.utils": Mock()}),
         patch("config.Config", config),
         patch(
@@ -70,8 +71,12 @@ def train(args: list[str]) -> Path:
         ),
         patch("sys.argv", ["train.py", *args]),
     ):
-        sys.modules["huggingface_hub"].hf_hub_download.side_effect = download_shard
+        hub = sys.modules["huggingface_hub"]
+        hub.hf_hub_download.side_effect = download_shard
+        hub.get_token.side_effect = lambda: os.environ.get("HF_TOKEN")
         job = runpy.run_path("train.py", run_name="__main__")
+    if os.environ.get("HF_TOKEN") != (None if control else "hf_rex_fixture"):
+        raise AssertionError("Unexpected worker authentication state")
     if control:
         api.upload_folder.assert_not_called()
     else:
