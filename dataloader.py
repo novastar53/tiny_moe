@@ -34,6 +34,7 @@ class BaseDataLoader(ABC):
         quiet: bool = False,
         start_shard: int = 0,
         start_shard_pos: int = 0,
+        cursor: dict | None = None,
     ):
         # Common initialization
         self.B = batch_size
@@ -43,10 +44,16 @@ class BaseDataLoader(ABC):
 
         # List and filter shards
         self.shards = self._list_shards(label)
+        if cursor is not None:
+            if start_shard or start_shard_pos:
+                raise ValueError("Conflicting start offset and checkpoint cursor")
+            start_shard, start_shard_pos = self._validate_cursor(cursor)
         self.cur_shard = start_shard
         self.shard_pos = start_shard_pos
         self.shard = self._load_shard()
         self.shard_size = len(self.shard)
+        if cursor is not None and self.shard_pos >= self.shard_size:
+            raise ValueError("Invalid checkpoint offset")
 
         if not quiet:
             logger.info(
@@ -72,34 +79,42 @@ start pos:      {start_shard_pos}
     def eot(self) -> int:
         return self.enc.eot_token
 
-    def cursor(self) -> dict:
+    def _cursor_at(self, index: int, position: int) -> dict:
         return {
             "source": getattr(self, "hf_repo", None),
             "label": self.label,
-            "shard": self.cur_shard,
-            "filename": self.shards[self.cur_shard],
-            "shards": len(self.shards),
-            "position": self.shard_pos,
-        }
-
-    def restore_cursor(self, cursor: dict) -> None:
-        index, position = cursor["shard"], cursor["position"]
-        if not 0 <= index < len(self.shards):
-            raise ValueError("Invalid checkpoint shard")
-        expected = self.cursor() | {
             "shard": index,
             "filename": self.shards[index],
+            "shards": len(self.shards),
             "position": position,
         }
-        if cursor != expected:
+
+    def cursor(self) -> dict:
+        return self._cursor_at(self.cur_shard, self.shard_pos)
+
+    def _validate_cursor(self, cursor: dict) -> tuple[int, int]:
+        # Validate before _load_shard can wrap the index or download a file.
+        if not isinstance(cursor, dict):
+            raise ValueError("Invalid checkpoint cursor")
+        index, position = cursor.get("shard"), cursor.get("position")
+        if type(index) is not int or not 0 <= index < len(self.shards):
+            raise ValueError("Invalid checkpoint shard")
+        if type(position) is not int or position < 0:
+            raise ValueError("Invalid checkpoint offset")
+        expected = self._cursor_at(index, position)
+        if type(cursor.get("shards")) is not int or cursor != expected:
             raise ValueError("Checkpoint dataset mismatch")
+        return index, position
+
+    def restore_cursor(self, cursor: dict) -> None:
+        index, position = self._validate_cursor(cursor)
         saved = self.cur_shard, self.shard, self.shard_size
         try:
             if index != self.cur_shard:
                 self.cur_shard = index
                 self.shard = self._load_shard()
                 self.shard_size = len(self.shard)
-            if not 0 <= position < self.shard_size:
+            if position >= self.shard_size:
                 raise ValueError("Invalid checkpoint offset")
         except Exception:
             self.cur_shard, self.shard, self.shard_size = saved
@@ -379,6 +394,7 @@ class HuggingfaceDataLoader(BaseDataLoader):
         hf_repo: str = "kjj0/fineweb100B-gpt2",
         num_train_shards: int | None = None,
         download: bool = True,
+        cursor: dict | None = None,
     ):
         """
         Args:
@@ -393,6 +409,7 @@ class HuggingfaceDataLoader(BaseDataLoader):
             hf_repo: HuggingFace repo ID for downloading
             num_train_shards: Limit number of train shards (None = all 1030)
             download: If True, download missing shards from HuggingFace
+            cursor: Resume directly from a saved shard and token offset.
         """
         self.dirpath = Path(dirpath)
         self.dirpath.mkdir(parents=True, exist_ok=True)
@@ -409,6 +426,7 @@ class HuggingfaceDataLoader(BaseDataLoader):
             quiet,
             start_shard=start_shard,
             start_shard_pos=start_shard_pos,
+            cursor=cursor,
         )
 
     def _list_shards(self, label: str | None) -> list[str]:
@@ -490,3 +508,26 @@ class HuggingfaceDataLoader(BaseDataLoader):
             self._schedule_next()
         self.shard_size = len(tokens)
         return tokens
+
+
+def create_training_loaders(
+    train_cursor: dict | None = None,
+    val_cursor: dict | None = None,
+    *,
+    dirpath: str,
+    batch_size: int,
+    block_size: int,
+    download: bool = True,
+) -> tuple[HuggingfaceDataLoader, HuggingfaceDataLoader]:
+    """Start both FineWeb streams at their saved cursors or at the beginning."""
+    options = dict(
+        dirpath=dirpath,
+        batch_size=batch_size,
+        block_size=block_size,
+        device_rank=1,
+        download=download,
+    )
+    return (
+        HuggingfaceDataLoader(**options, label="train", cursor=train_cursor),
+        HuggingfaceDataLoader(**options, label="val", quiet=True, cursor=val_cursor),
+    )

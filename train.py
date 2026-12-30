@@ -6,6 +6,7 @@
 import argparse
 import signal
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from pprint import pformat
 from dataclasses import dataclass
@@ -23,8 +24,12 @@ from model_sharding import sharding_summary, validate_expert_mesh
 from config import ABLATIONS, Config
 from training_checks import checked_losses
 from training_timing import TrainingTimer
-from training_checkpoint import new_checkpoints, restore_training, save_training
-from dataloader import BlendedCloudDataLoader, DataLoader, HuggingfaceDataLoader
+from training_checkpoint import (
+    new_checkpoints,
+    restore_training_with_loaders,
+    save_training,
+)
+from dataloader import create_training_loaders
 from utils import (
     generate_readable_code,
     create_training_state,
@@ -181,31 +186,18 @@ plot_lr_schedule(
     height=20,
 )
 
-# Set up Dataloader
 
-#train_dl = DataLoader(dirpath="datasets/panchatantra-ryder/processed",
-#                      batch_size=trconf.mB,
-#                      block_size=trconf.T,
-#                      device_rank=1,
-#                      label="train")
-
-
-train_dl = HuggingfaceDataLoader(dirpath="datasets/fineweb-edu/fineweb100B",
-                                 batch_size=trconf.mB,
-                                 block_size=trconf.T,
-                                 device_rank=1,
-                                 label="train")
-
-val_dl = HuggingfaceDataLoader(dirpath="datasets/fineweb-edu/fineweb100B",
-                               batch_size=trconf.mB,
-                               block_size=trconf.T,
-                               device_rank=1,
-                               label="val",
-                               quiet=True)
-
-if args.resume is not None:
-    step = restore_training(
-        args.resume.resolve(), m, optimizer, trconf, train_dl, val_dl, mesh
+make_loaders = partial(
+    create_training_loaders,
+    dirpath="datasets/fineweb-edu/fineweb100B",
+    batch_size=trconf.mB,
+    block_size=trconf.T,
+)
+if args.resume is None:
+    train_dl, val_dl = make_loaders()
+else:
+    step, train_dl, val_dl = restore_training_with_loaders(
+        args.resume.resolve(), m, optimizer, trconf, mesh, make_loaders
     )
     train_logger.info(f"Restored step {step} from {args.resume}")
 

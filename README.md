@@ -295,9 +295,12 @@ error of outputs and gradients before timing. Training uses the padded path.
 
 ### Training shard prefetch
 
-After any checkpoint restore, the FineWeb loader reads or downloads one
-training shard ahead on a background thread. This can use one additional
-shard of host memory. Use `python train.py --no-prefetch` for synchronous reads.
+On resume, the training and validation loaders open the shards named by their
+saved cursors and start at the saved token offsets. A later training shard can
+be resumed without downloading the first shard. Once restoration succeeds,
+the FineWeb loader reads or downloads one training shard ahead on a background
+thread. This can use one additional shard of host memory. Use
+`python train.py --no-prefetch` for synchronous reads.
 The cursor advances only when training consumes a batch. A failed shard read
 raises an exception when the batch needs it and restores the previous cursor.
 Shutdown waits for an active read or download to finish.

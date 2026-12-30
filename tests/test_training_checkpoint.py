@@ -1,9 +1,10 @@
 import tempfile
 import unittest
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import flax.nnx as nnx
 import jax
@@ -12,6 +13,7 @@ import optax
 
 import training_checkpoint
 from config import Config
+from dataloader import BaseDataLoader, HuggingfaceDataLoader, create_training_loaders
 from tests.fixtures import Tokens
 from tiny_moe import Tiny_MoE
 from training_checkpoint import new_checkpoints, restore_training, save_training
@@ -27,8 +29,8 @@ class Run(NamedTuple):
     model: Tiny_MoE
     optimizer: nnx.Optimizer
     trainer: Training
-    train: Tokens
-    val: Tokens
+    train: BaseDataLoader
+    val: BaseDataLoader
 
 
 class CheckpointTests(unittest.TestCase):
@@ -181,6 +183,73 @@ class CheckpointTests(unittest.TestCase):
                 np.testing.assert_array_equal(a, b)
             self.assertEqual(int(resumed.optimizer.step.value), step)
             self.assert_same_state(original, resumed)
+
+    def test_resume_reads_only_saved_shards_and_replays_both_streams(self):
+        make_loaders = partial(
+            create_training_loaders,
+            dirpath=str(self.root.parent),
+            batch_size=8,
+            block_size=8,
+            download=False,
+        )
+
+        def tokens(name: str) -> np.ndarray:
+            number = int(Path(name).stem.rsplit("_", 1)[1])
+            return (np.arange(91, dtype=np.uint16) + number) % self.config.vocab_size
+
+        with patch.object(
+            HuggingfaceDataLoader, "_read_shard", side_effect=tokens
+        ) as read:
+            original = self.make_run(11)
+            train, val = make_loaders()
+            original = original._replace(train=train, val=val)
+            self.update(original)
+            self.update(original)
+            val()
+            with new_checkpoints(self.root) as manager:
+                save_training(manager, *original)
+
+            resumed = self.make_run(23)
+            read.reset_mock()
+            step, train_dl, val_dl = training_checkpoint.restore_training_with_loaders(
+                self.root,
+                resumed.model,
+                resumed.optimizer,
+                self.trainer,
+                self.mesh,
+                make_loaders,
+            )
+            self.assertEqual(step, 2)
+            self.assertEqual(
+                read.call_args_list,
+                [call("fineweb_train_000002.bin"), call("fineweb_val_000000.bin")],
+            )
+            self.assertEqual(train.cursor(), train_dl.cursor())
+            self.assertEqual(val.cursor(), val_dl.cursor())
+            for _ in range(4):
+                np.testing.assert_array_equal(train(), train_dl())
+                np.testing.assert_array_equal(val(), val_dl())
+                self.assertEqual(train.cursor(), train_dl.cursor())
+                self.assertEqual(val.cursor(), val_dl.cursor())
+
+    def test_resume_requires_both_checkpoint_cursors(self):
+        run = self.make_run(11)
+        config = training_checkpoint._config(run.model, run.trainer)
+        for key in ("train", "val"):
+            metadata = {
+                "config": config,
+                "train": run.train.cursor(),
+                "val": run.val.cursor(),
+            }
+            del metadata[key]
+            with self.subTest(missing=key), patch.object(
+                training_checkpoint, "open_checkpoint"
+            ) as opened:
+                manager = opened.return_value
+                manager.__enter__.return_value = (manager, 1, metadata)
+                with self.assertRaisesRegex(ValueError, "dataset cursors"):
+                    restore_training(self.root, *run, self.mesh)
+                manager.restore.assert_not_called()
 
     def test_resume(self):
         original = self.make_run(11)

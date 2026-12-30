@@ -55,7 +55,7 @@ class PrefetchTests(unittest.TestCase):
             header.tofile(f)
             (np.arange(size - missing, dtype=np.uint16) + 100 * number).tofile(f)
 
-    def loader(self, length=6):
+    def loader(self, length=6, *, cursor=None):
         return HuggingfaceDataLoader(
             self.directory,
             1,
@@ -65,7 +65,47 @@ class PrefetchTests(unittest.TestCase):
             download=False,
             num_train_shards=3,
             quiet=True,
+            cursor=cursor,
         )
+
+    def test_resume_at_offset_with_prefetch_and_wraparound(self):
+        original = self.loader()
+        original()
+        original()
+        cursor = original.cursor()
+        self.assertEqual((cursor["shard"], cursor["position"]), (1, 3))
+        resumed = self.loader(cursor=cursor)
+        with resumed.prefetch():
+            for _ in range(8):
+                np.testing.assert_array_equal(original(), resumed())
+                self.assertEqual(original.cursor(), resumed.cursor())
+
+    def test_invalid_cursor_rejected_before_shard_read(self):
+        cursor = self.loader().cursor()
+        with patch.object(HuggingfaceDataLoader, "_read_shard") as read:
+            for invalid in (
+                {},
+                cursor | {"source": "another-repo"},
+                cursor | {"label": "val"},
+                cursor | {"filename": "fineweb_train_000002.bin"},
+                cursor | {"shards": 2},
+                cursor | {"shard": -1},
+                cursor | {"shard": 3},
+                cursor | {"shard": False},
+                cursor | {"position": -1},
+                cursor | {"position": 0.5},
+            ):
+                with self.subTest(cursor=invalid), self.assertRaises(ValueError):
+                    self.loader(cursor=invalid)
+            read.assert_not_called()
+
+    def test_offset_at_end_of_saved_shard_is_invalid(self):
+        loader = self.loader()
+        loader()
+        loader()
+        cursor = loader.cursor() | {"position": loader.shard_size}
+        with self.assertRaisesRegex(ValueError, "Invalid checkpoint offset"):
+            self.loader(cursor=cursor)
 
     def test_prefetch_runs_ahead_without_advancing_cursor(self):
         loader = self.loader()

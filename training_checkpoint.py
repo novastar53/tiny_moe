@@ -1,7 +1,7 @@
 """Atomic training snapshots. Each writer owns a new run directory."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -170,22 +170,45 @@ def restore_model_state(
     verify_expert_sharding(model, mesh)
 
 
-def restore_training(
-    directory: Path, model, optimizer, trainer, train_dl, val_dl, mesh
-) -> int:
+def restore_training_with_loaders(
+    directory: Path,
+    model: nnx.Module,
+    optimizer: nnx.Optimizer,
+    trainer,
+    mesh: jax.sharding.Mesh,
+    make_loaders: Callable[[dict, dict], tuple],
+) -> tuple:
+    """Restore arrays and build loaders from the same completed checkpoint."""
     validate_expert_mesh(model.config, mesh)
     with open_checkpoint(directory) as (manager, step, metadata):
         if metadata["config"] != _config(model, trainer):
             raise ValueError("Checkpoint model or trainer configuration mismatch")
 
+        if not all(isinstance(metadata.get(key), dict) for key in ("train", "val")):
+            raise ValueError("Invalid checkpoint dataset cursors")
         target = _restore_target(model, mesh, optimizer)
         state = manager.restore(step, args=ocp.args.StandardRestore(target))
 
     if int(state["optimizer"]["step"].value) != step:
         raise ValueError("Checkpoint step disagrees with optimizer state")
-    train_dl.restore_cursor(metadata["train"])
-    val_dl.restore_cursor(metadata["val"])
+    train_dl, val_dl = make_loaders(metadata["train"], metadata["val"])
     nnx.update(model, jax.tree.map(_decode_key, nnx.state(model), state["model"]))
     verify_expert_sharding(model, mesh)
     nnx.update(optimizer, state["optimizer"])
+    return step, train_dl, val_dl
+
+
+def restore_training(
+    directory: Path, model, optimizer, trainer, train_dl, val_dl, mesh
+) -> int:
+    """Restore into existing loaders for callers that already own them."""
+
+    def restore_loaders(train_cursor: dict, val_cursor: dict) -> tuple:
+        train_dl.restore_cursor(train_cursor)
+        val_dl.restore_cursor(val_cursor)
+        return train_dl, val_dl
+
+    step, _, _ = restore_training_with_loaders(
+        directory, model, optimizer, trainer, mesh, restore_loaders
+    )
     return step
