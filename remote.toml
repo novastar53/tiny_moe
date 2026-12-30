@@ -29,3 +29,17 @@ XLA_PYTHON_CLIENT_PREALLOCATE = "false"
 
 [artifacts]
 include = ["artifacts/gpu_smoke.json"]
+
+# Screen for a large GPU. The full batch can still exceed available memory.
+[profiles.benchmark.resources]
+min_vram_gib = 70
+min_ram_gib = 32
+
+[profiles.benchmark.run]
+command = [
+    "@python", "-u", "gpu_smoke.py", "--output-dir", "@artifacts",
+    "--benchmark-steps", "10", "--batch-per-device", "8",
+]
+
+[profiles.benchmark.artifacts]
+include = ["artifacts/remat_on.json", "artifacts/remat_off.json"]

@@ -21,7 +21,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(model.h[0].moe.b_fc.shape, (8, 1, 2048))
         self.assertEqual(model.h[0].moe.expert_capacity(config.block_size), 1280)
         self.assertEqual(config.dtype, jnp.bfloat16)
-        self.assertEqual(config.window_size, (512, 0))
+        for block in model.h:
+            self.assertEqual(block.attn.config.window_size, (512, 0))
 
     def test_attention_backend_and_explicit_override(self):
         for platform, expected in (("cpu", "xla"), ("gpu", "flash_attn_jax")):

@@ -7,9 +7,43 @@ import numpy as np
 
 from config import Config
 from tiny_moe import Tiny_MoE
+from utils import step_fn, training_transform
 
 
 class TinyMoETests(unittest.TestCase):
+    def test_value_residual_keeps_small_warmup_update(self):
+        config = Config(
+            n_embed=16,
+            n_glu_hidden=16,
+            n_layer=2,
+            n_head=2,
+            n_kv_head=1,
+            vocab_size=32,
+            block_size=8,
+            dtype=jnp.bfloat16,
+            sdpa_implementation="xla",
+        )
+        with jax.sharding.Mesh(jax.devices(), ["devices"]):
+            model = Tiny_MoE(config, nnx.Rngs(default=7))
+            model.train(add_noise=False)
+            # The zero-initialized projection would block the first gradient.
+            model.h[1].attn.wproj.kernel.value = jnp.eye(config.n_embed)
+            tx, _ = training_transform(
+                model, max_lr=8e-3, warmup_steps=1000, weight_decay=0.0
+            )
+            optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+            inputs = jnp.arange(64).reshape(8, 8) % config.vocab_size
+            step_fn(model, optimizer, inputs, (inputs + 1) % config.vocab_size)
+
+        # Only later layers mix in the first layer's values. This update
+        # is smaller than the spacing between BF16 values around 0.5.
+        weights = model.value_residual_lambdas.value
+        self.assertNotEqual(float(weights[1]), config.value_residual_init)
+        self.assertEqual(
+            float(weights[1].astype(config.dtype)), config.value_residual_init
+        )
+        self.assertEqual(weights.dtype, jnp.float32)
+
     def test_model_logits_are_causal(self):
         config = Config(
             n_embed=16,

@@ -12,7 +12,7 @@ import optax
 
 from config import Config
 from modules.moe import _expert_mlp, _remat_expert_mlp
-from utils import create_sharded_model, step_fn, token_loss
+from utils import create_sharded_model, make_weight_decay_mask, step_fn, token_loss
 
 
 def profile_projection():
@@ -79,7 +79,8 @@ def profile(config: Config, mesh: jax.sharding.Mesh, remat: bool, steps: int):
     model.train(
         add_noise=False, load_balance_loss=True, z_loss=True, remat_experts=remat
     )
-    opt = nnx.Optimizer(model, optax.adamw(0.001), wrt=nnx.Param)
+    mask = make_weight_decay_mask(nnx.state(model, nnx.Param))
+    opt = nnx.Optimizer(model, optax.adamw(0.001, mask=mask), wrt=nnx.Param)
     sharding = jax.sharding.NamedSharding(mesh, config.expert_partition_spec)
     shape = (8 * mesh.size, config.block_size)
     tokens = jax.random.randint(

@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import orbax.checkpoint as ocp
 
 from config import Config
+from model_sharding import validate_expert_mesh, verify_expert_sharding
 
 
 def new_checkpoints(directory: Path) -> ocp.CheckpointManager:
@@ -142,11 +143,13 @@ def restore_model_state(
     )
     state = ocp.tree.deserialize_tree(restored["model"], target)
     nnx.update(model, jax.tree.map(_decode_key, template, state))
+    verify_expert_sharding(model, mesh)
 
 
 def restore_training(
     directory: Path, model, optimizer, trainer, train_dl, val_dl, mesh
 ) -> int:
+    validate_expert_mesh(model.config, mesh)
     with open_checkpoint(directory) as (manager, step, metadata):
         if metadata["config"] != _config(model, trainer):
             raise ValueError("Checkpoint model or trainer configuration mismatch")
@@ -168,5 +171,6 @@ def restore_training(
     train_dl.restore_cursor(metadata["train"])
     val_dl.restore_cursor(metadata["val"])
     nnx.update(model, jax.tree.map(_decode_key, nnx.state(model), state["model"]))
+    verify_expert_sharding(model, mesh)
     nnx.update(optimizer, state["optimizer"])
     return step

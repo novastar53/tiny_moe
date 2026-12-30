@@ -11,7 +11,14 @@ import optax
 
 from config import Config
 from tiny_moe import Tiny_MoE
-from utils import append_routing_metrics, compute_val_loss, loss_fn, step_fn, token_loss
+from utils import (
+    append_routing_metrics,
+    compute_val_loss,
+    loss_fn,
+    step_fn,
+    token_loss,
+    training_transform,
+)
 
 
 class LossTests(unittest.TestCase):
@@ -134,3 +141,74 @@ class LossTests(unittest.TestCase):
         actual = token_loss(x, labels, 0.0, project=project)
         expected = token_loss(x @ weights.T, labels, 0.0)
         np.testing.assert_allclose(actual, expected, rtol=1e-6)
+
+
+class WeightDecayTests(unittest.TestCase):
+    def setUp(self):
+        config = Config(
+            n_embed=8,
+            n_glu_hidden=12,
+            n_experts=2,
+            n_layer=1,
+            n_head=2,
+            n_kv_head=1,
+            block_size=8,
+            vocab_size=16,
+            moe_bias=True,
+            dtype=jnp.float32,
+        )
+        self.model = Tiny_MoE(config, nnx.Rngs(0))
+        # Zero-initialized biases and projections would hide accidental decay.
+        params = nnx.state(self.model, nnx.Param)
+        nnx.update(self.model, jax.tree.map(jnp.ones_like, params))
+        self.lr, self.decay = 0.01, 0.1
+        tx, self.decay_count = training_transform(
+            self.model, max_lr=self.lr, warmup_steps=1, weight_decay=self.decay
+        )
+        self.optimizer = nnx.Optimizer(self.model, tx, wrt=nnx.Param)
+
+    def test_zero_gradients_isolate_adamw_decay(self):
+        grads = jax.tree.map(jnp.zeros_like, nnx.state(self.model, nnx.Param))
+        self.optimizer.update(self.model, grads)
+
+        block = self.model.h[0]
+        moe = block.moe
+        weights = (
+            self.model.embedding.embedding,
+            block.attn.wq.kernel,
+            block.attn.wkv.kernel,
+            block.attn.wproj.kernel,
+            moe.router_gate.kernel,
+            moe.w_fc,
+            moe.w_gate,
+            moe.w_proj,
+        )
+        for weight in weights:
+            np.testing.assert_allclose(
+                weight.value, 1 - self.lr * self.decay, rtol=1e-6
+            )
+        for param in (
+            moe.b_fc,
+            moe.b_gate,
+            moe.b_proj,
+            moe.router_gate.bias,
+            self.model.rms_n_f.scale,
+            self.model.value_residual_lambdas,
+        ):
+            np.testing.assert_array_equal(param.value, 1.0)
+        self.assertEqual(self.decay_count, sum(w.value.size for w in weights))
+
+    def test_expert_biases_still_learn_from_gradients(self):
+        inputs = jnp.ones((2, 1, 8))
+
+        def loss(model):
+            output = model.h[0].moe._apply_experts(inputs)
+            return jnp.mean(output**2)
+
+        with jax.sharding.Mesh(jax.devices()[:1], ["devices"]):
+            before, grads = nnx.value_and_grad(loss)(self.model)
+            self.optimizer.update(self.model, grads)
+            self.assertLess(loss(self.model), before)
+        moe = self.model.h[0].moe
+        for bias in (moe.b_fc, moe.b_gate, moe.b_proj):
+            np.testing.assert_array_less(bias.value, 1.0)

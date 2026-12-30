@@ -46,7 +46,7 @@ class MoE(nnx.Module):
     def __init__(self, config, rngs: nnx.Rngs):
         self.config = config
         self.add_noise = False
-        self.remat_experts = False
+        self.remat_experts = config.default_remat_experts
         self.load_balance_loss = False
         self.z_loss = False
         self.gate_noise_rngstream = rngs.gate_noise

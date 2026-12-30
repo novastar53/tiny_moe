@@ -21,12 +21,12 @@ import flax.nnx as nnx
 import optax
 
 from logging_config import setup_logging
+from model_sharding import sharding_summary, validate_expert_mesh
 from config import ABLATIONS, Config
 from training_checkpoint import new_checkpoints, restore_training, save_training
 from dataloader import BlendedCloudDataLoader, DataLoader, HuggingfaceDataLoader
 from utils import (
     generate_readable_code,
-    count_params,
     create_sharded_model,
     step_fn,
     training_transform,
@@ -47,8 +47,9 @@ parser.add_argument(
 )
 parser.add_argument(
     "--remat-experts",
-    action="store_true",
-    help="Recompute expert MLP activations during backpropagation to save memory",
+    action=argparse.BooleanOptionalAction,
+    default=Config.default_remat_experts,
+    help="Recompute expert MLP activations during backpropagation (default: on)",
 )
 parser.add_argument(
     "--no-prefetch",
@@ -67,8 +68,15 @@ args = parser.parse_args()
 print(f"Jax Version: {jax.__version__}")
 print(f"Flax Version: {flax.__version__}")
 
-# Set up logging
 config = Config(**ABLATIONS[args.ablation])
+mesh = Mesh(jax.devices(), ["devices"])
+num_devices = mesh.size
+try:
+    validate_expert_mesh(config, mesh)
+except ValueError as error:
+    parser.error(str(error))
+
+# Set up logging
 output_dir = Path("training_runs").absolute()
 timestamp = datetime.now().strftime("%Y%m%d")
 random_code = generate_readable_code()
@@ -85,10 +93,7 @@ train_logger.info(f"Flax version: {flax.__version__}")
 train_logger.info(f"Optax version: {optax.__version__}")
 device = jax.default_backend()
 train_logger.info(f"Platform: {device}")
-devices = jax.devices()
-num_devices = len(jax.devices())
-train_logger.info(f"Num Devices: {num_devices}")
-train_logger.info(f"Devices: {jax.devices()}")
+train_logger.info(f"Devices ({num_devices}): {mesh.devices.tolist()}")
 
 
 # Set the default precision for matrix multiplication
@@ -119,14 +124,11 @@ rngs = nnx.Rngs(default=jax.random.key(args.seed), gate_noise=jax.random.key(42)
 train_logger.info(f"Ablation: {args.ablation} | initialization seed: {args.seed}")
 train_logger.info(f"Model config:\n{pformat(config)}")
 
-mesh = Mesh(jax.devices(), ["devices"])
 m = create_sharded_model(config, mesh, rngs)
-total_params = count_params(m)
-moe_params = count_params(m, "moe")
-
-train_logger.info(f"Parameter Count: {total_params:,}")
-train_logger.info(f"Sharded / MoE Parameter Count: {moe_params:,}")
-train_logger.info(f"Replicated Parameter Count: {total_params - moe_params:,}")
+train_logger.info(
+    f"Verified {config.n_experts} experts per layer across {num_devices} devices "
+    f"({config.n_experts // num_devices} per device) in all {config.n_layer} layers"
+)
 
 # Set up training config
 
@@ -165,6 +167,18 @@ tx, weight_decay_param_count = training_transform(
     weight_decay=trconf.weight_decay,
 )
 optimizer = nnx.Optimizer(m, tx, wrt=nnx.Param)
+layout = sharding_summary(m, optimizer)
+train_logger.info(
+    f"Parameters: {layout['total_params']:,} total | "
+    f"{layout['sharded_params']:,} sharded | {layout['replicated_params']:,} replicated"
+)
+param_gib = layout["parameter_bytes_per_device"] / 2**30
+adam_gib = layout["optimizer_bytes_per_device"] / 2**30
+train_logger.info(
+    f"Estimated storage per device: {param_gib:.2f} GiB parameters + "
+    f"{adam_gib:.2f} GiB AdamW = {param_gib + adam_gib:.2f} GiB "
+    "(excludes gradients, activations and temporary buffers)"
+)
 train_logger.info(f"Weight decay param count: {weight_decay_param_count:,}")
 train_logger.info(f"Training config:\n{pformat(trconf)}")
 train_logger.info(f"Effective batch size per device: {trconf.mB // num_devices}")

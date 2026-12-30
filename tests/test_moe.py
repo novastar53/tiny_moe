@@ -183,9 +183,10 @@ class MoETests(unittest.TestCase):
             return m(x)["y"].astype(jnp.float32).sum()
 
         with jax.sharding.Mesh(jax.devices(), ["devices"]):
-            expected, grads = nnx.value_and_grad(objective)(layer)
-            layer.remat_experts = True
+            self.assertTrue(layer.remat_experts)
             actual, remat_grads = nnx.value_and_grad(objective)(layer)
+            layer.remat_experts = False
+            expected, grads = nnx.value_and_grad(objective)(layer)
         np.testing.assert_array_equal(actual, expected)
         for a, b in zip(
             jax.tree.leaves(grads), jax.tree.leaves(remat_grads), strict=True

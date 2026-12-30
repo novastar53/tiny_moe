@@ -25,7 +25,10 @@ Every [transformer block](tiny_moe.py) applies causal grouped-query attention
 followed by a mixture of experts. Both sublayers use pre-RMSNorm and residual
 connections. The input embedding also serves as the output projection.
 
-- [Attention](modules/attn.py) uses rotary position embeddings and normalizes
+- [Attention](modules/attn.py) uses the same causal sliding window in all 30
+  layers. With `window_size=(512, 0)`, each token attends to itself and up to
+  512 previous tokens on every backend. A negative left radius allows all
+  earlier tokens. Attention uses rotary position embeddings and normalizes
   queries and keys. RoPE angles are computed in FP32 so adjacent positions
   remain distinct in long sequences. Later layers can reuse first-layer values.
 - [Routing](modules/moe.py) selects two of eight experts per token by default.
@@ -58,6 +61,20 @@ and generation. The production model has 30 layers, width 672, 12 query heads,
 four key/value heads and a context length of 4,096. It uses Flash Attention
 on GPU and XLA elsewhere. Training presets override only the selected experiment
 settings.
+
+The eight experts per layer support **1, 2, 4 or 8 devices**. Training uses
+all devices visible to JAX. Set `CUDA_VISIBLE_DEVICES` before starting Python
+to select a compatible subset. For example, on a host with three GPUs, use
+`CUDA_VISIBLE_DEVICES=0,1 python train.py` to train on two.
+
+[Device validation](model_sharding.py) rejects incompatible device counts
+before model allocation. After initialization or checkpoint restoration,
+it checks that every expert kernel and enabled bias is split along the expert
+axis. A single device holds all eight experts. The startup log reports
+sharded and replicated parameter counts from the actual arrays, including
+replicated routers. Per-device storage estimates cover parameters and AdamW
+state. Gradients, activations and temporary buffers require additional memory.
+The rex GPU reports include the same counts and byte estimates under `sharding`.
 
 [train.py](train.py) downloads missing GPT-2 tokenized shards from `kjj0/fineweb100B-gpt2` into
 `datasets/fineweb-edu/fineweb100B`. For a short local run, use the
@@ -188,11 +205,48 @@ use a fresh output directory. Adjust `--layers` to test a different depth.
 python gpu_smoke.py --layers 2 --output-dir /tmp/tiny-moe-smoke-001
 ```
 
-### Profiling expert memory and communication
+### Benchmarking expert rematerialization with rex
 
-Use `python train.py --remat-experts` to recompute expert MLP activations
-during backpropagation. This option leaves routing and communication outside
-the recomputed region. It is off by default.
+Training recomputes expert MLP activations during backpropagation by default.
+Routing and communication stay outside the recomputed region. Use
+`python train.py --no-remat-experts` to retain the activations instead.
+The existing `--remat-experts` flag still explicitly enables recomputation.
+Either mode can resume the same checkpoint.
+
+Use the `benchmark` profile to compare both modes on the same worker.
+It runs the full 30-layer model with eight synthetic 4,096-token sequences
+per GPU, one GPU by default. The initial screen of 70 GiB free VRAM and
+32 GiB free host RAM is an estimate. Either mode may run out of memory.
+Use a fresh ID and a pushed revision containing the benchmark.
+
+```bash
+rex match --config remote.toml --profile benchmark --host gpu-server
+rex start --config remote.toml --profile benchmark --host gpu-server --run-id tiny-moe-bench-001
+rex stream tiny-moe-bench-001
+rex pull tiny-moe-bench-001 --json
+```
+
+The two modes run sequentially in fresh processes with identical seeds and
+inputs. Each performs two warmup updates and ten timed updates. The
+`benchmark` field reports mean synchronized step time in milliseconds and
+total tokens per second across all GPUs. Timing excludes input transfer,
+warmups and logging. `peak_bytes_in_use` lists JAX allocator peaks per GPU
+from initialization through the final step, including warmup. A missing
+counter appears as `null`. Other GPU allocations can increase total usage.
+
+Check the pull's run ID and final state as above. Compare
+`artifacts/remat_on.json` and `artifacts/remat_off.json` in the returned
+snapshot. Rematerialization runs first. If the second process fails, rex
+reports failure and the first report remains available to pull.
+
+For a smaller comparison on a CUDA worker, reduce depth and batch size.
+
+```bash
+python gpu_smoke.py --benchmark-steps 10 --layers 4 --batch-per-device 2 \
+    --output-dir /tmp/tiny-moe-bench-001
+```
+
+### Profiling expert memory and communication
 
 The following commands compare both modes with a small synthetic model,
 XLA attention, and no dataset or checkpoint access. Omit `--steps` to compile
@@ -349,7 +403,9 @@ The model uses an **inverse square root** learning rate schedule with linear war
 - Max LR: `8e-3`
 - Warmup: 1% of total training steps
 - Optimizer: AdamW (β₁=0.9, β₂=0.95)
-- Weight decay: 0.1 (applied only to 2D+ weight matrices)
+- AdamW applies 0.1 weight decay to the token embedding and attention, router
+  and expert kernels. It excludes all biases, including stacked expert biases,
+  along with normalization scales and value residual coefficients.
 - Gradient clipping: 1.0 (global norm)
 
 ### FineWeb-Edu training history

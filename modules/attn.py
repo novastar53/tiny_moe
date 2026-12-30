@@ -107,14 +107,15 @@ class Attention(nnx.Module):
         k = self.k_norm(k)
 
         implementation = self.config.sdpa_implementation
-        local_window = None
+        # The left radius counts previous tokens, excluding the query itself.
+        # Causality fixes the right radius at zero. A negative or prefix-wide
+        # radius needs only the causal mask.
+        left, _ = self.config.window_size
+        local_window = (left, 0) if 0 <= left < T - 1 else None
         if (
             implementation in ("flash_attn_jax", "cudnn")
             and jax.default_backend() != "gpu"
         ):
-            # A GPU checkpoint can be restored on CPU. Keep its attention pattern.
-            if implementation == "flash_attn_jax":
-                local_window = tuple(T if w < 0 else w for w in self.config.window_size)
             implementation = "xla"
 
         match implementation:
@@ -139,7 +140,7 @@ class Attention(nnx.Module):
                     v,
                     softmax_scale=1.0 / math.sqrt(head_dim),
                     is_causal=True,
-                    window_size=self.config.window_size,
+                    window_size=local_window or (-1, -1),
                 )
             case _:
                 _, _, n_head, hs = q.shape
@@ -158,8 +159,10 @@ class Attention(nnx.Module):
 
                 att = (q @ k) / jnp.sqrt(hs)  # (B, n_kv_head, G, T, T)
 
-                mask = jnp.tril(jnp.ones((T, T), dtype=jnp.bool))[None, None, None, ...]
-                att = jnp.where(mask == False, float("-inf"), att)
+                mask = jnp.tril(jnp.ones((T, T), dtype=jnp.bool_))
+                if local_window is not None:
+                    mask = jnp.triu(mask, k=-left)
+                att = jnp.where(mask, att, -jnp.inf)
                 att = jax.nn.softmax(att, axis=-1)
                 y = att @ v
                 y = y.transpose((0, 3, 1, 2, 4))  # (B, T, n_kv_head, G, hs)

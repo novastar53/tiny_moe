@@ -71,8 +71,9 @@ class Tiny_MoE(nnx.Module):
             rngs=rngs,
         )
 
+        # Keep small optimizer updates in FP32. Attention casts to the value dtype.
         self.value_residual_lambdas = nnx.Param(
-            jnp.full(config.n_layer, config.value_residual_init, dtype=config.dtype)
+            jnp.full(config.n_layer, config.value_residual_init, dtype=jnp.float32)
         )
 
         self.h = [Block(config, layer_idx=i, rngs=rngs) for i in range(config.n_layer)]

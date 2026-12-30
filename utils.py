@@ -13,6 +13,7 @@ import optax
 import orbax.checkpoint as ocp
 
 from config import Config
+from model_sharding import validate_expert_mesh, verify_expert_sharding
 from modules.rope import calc_rope_omega_llama
 from tiny_moe import Tiny_MoE
 
@@ -46,8 +47,17 @@ def generate_readable_code():
     return f"{random.choice(words)}_{random.choice(words)}"
 
 
+def create_sharded_model(
+    config: Config, mesh: jax.sharding.Mesh, rngs: nnx.Rngs
+) -> Tiny_MoE:
+    validate_expert_mesh(config, mesh)
+    model = _initialize_sharded_model(config, mesh, rngs)
+    verify_expert_sharding(model, mesh)
+    return model
+
+
 @nnx.jit(static_argnums=(0, 1))
-def create_sharded_model(config: Config, mesh: jax.sharding.Mesh, rngs: nnx.Rngs):
+def _initialize_sharded_model(config: Config, mesh: jax.sharding.Mesh, rngs: nnx.Rngs):
     with mesh:
         m = Tiny_MoE(config, rngs)
         state = nnx.state(m)
@@ -274,6 +284,21 @@ def run_validation(model, val_dataloader, data_sharding, num_batches: int = 50):
     return total_loss / num_batches, total_logits_loss / num_batches
 
 
+def make_weight_decay_mask(params: nnx.State) -> nnx.State:
+    """Decay matrix weights and stacked kernels, excluding all biases."""
+
+    def should_decay(path, param: nnx.Param) -> bool:
+        # Stacked expert biases have rank three, just like expert kernels.
+        name = path[-1].key
+        if isinstance(name, str) and (name == "bias" or name.startswith("b_")):
+            return False
+        return param.value.ndim > 1
+
+    return jax.tree.map_with_path(
+        should_decay, params, is_leaf=lambda node: isinstance(node, nnx.Param)
+    )
+
+
 def training_transform(
     model: nnx.Module,
     *,
@@ -286,9 +311,7 @@ def training_transform(
 ) -> tuple[optax.GradientTransformation, int]:
     """Share the clipping, decay mask and AdamW schedule across training runs."""
     params = nnx.state(model, nnx.Param)
-    mask = jax.tree.map(
-        lambda x: len(x.value.shape) > 1, params, is_leaf=lambda n: isinstance(n, nnx.Param)
-    )
+    mask = make_weight_decay_mask(params)
     tx = optax.chain(
         optax.clip_by_global_norm(max_grad_norm),
         optax.adamw(

@@ -52,22 +52,74 @@ class ValueResidualTests(unittest.TestCase):
 
 
 class AttentionBackendTests(unittest.TestCase):
-    def test_flash_checkpoint_keeps_its_window_on_cpu(self):
+    def uniform_attention(self, backend, length, width=4, **kwargs):
         config = Config(
-            n_embed=4,
+            n_embed=width,
             n_head=1,
             n_kv_head=1,
-            block_size=4,
-            sdpa_implementation="flash_attn_jax",
-            window_size=(1, 0),
-            dtype=jnp.float32,
+            block_size=length,
+            sdpa_implementation=backend,
+            **kwargs,
         )
         layer = Attention(config, nnx.Rngs(0))
-        # With zero keys, attention is uniform over the visible positions.
+        # Zero keys make attention uniform over visible positions.
         layer.wkv.kernel.value = jnp.concatenate(
-            [jnp.zeros((4, 4)), jnp.eye(4)], axis=1
+            [jnp.zeros((width, width)), jnp.eye(width)], axis=1
         )
-        layer.wproj.kernel.value = jnp.eye(4)
+        layer.wproj.kernel.value = jnp.eye(width)
+        return layer
+
+    def test_causal_windows_and_cpu_fallbacks(self):
+        # Identity values expose every attention probability, including
+        # any accidental access to a future token.
+        x = jnp.eye(4)[None, ...]
         with patch("modules.attn.jax.default_backend", return_value="cpu"):
-            output, _ = layer(jnp.eye(4)[None, ...])
-        np.testing.assert_allclose(output[0, -1], [0, 0, 0.5, 0.5])
+            for backend in ("xla", "slow", "flash_attn_jax", "cudnn"):
+                for window in ((1, 0), (0, 0), (-1, -1), (1, 2)):
+                    with self.subTest(backend=backend, window=window):
+                        layer = self.uniform_attention(
+                            backend, 4, window_size=window, dtype=jnp.float32
+                        )
+                        output, _ = layer(x)
+                        expected = np.zeros((4, 4))
+                        for i in range(4):
+                            start = max(0, i - window[0]) if window[0] >= 0 else 0
+                            expected[i, start : i + 1] = 1 / (i - start + 1)
+                        np.testing.assert_allclose(output[0], expected, atol=1e-7)
+
+    def test_production_window_includes_512_but_excludes_513(self):
+        # Use native CUDA kernels when available. Each marker occupies a
+        # separate value channel so BF16 rounding cannot hide a dropped key.
+        x = jnp.zeros((1, 1024, 64), dtype=jnp.bfloat16)
+        x = x.at[0, 0, 0].set(1).at[0, 1, 1].set(1).at[0, 513, 2].set(1)
+        for backend in ("xla", "slow", "flash_attn_jax", "cudnn"):
+            with self.subTest(backend=backend):
+                layer = self.uniform_attention(backend, 1024, width=64)
+                output, _ = layer(x)
+                actual = output[0, 512:514, :3].astype(jnp.float32)
+                expected = np.array([[1, 1, 0], [0, 1, 1]]) / 513
+                np.testing.assert_allclose(actual, expected, rtol=0.01, atol=0)
+
+    def test_grouped_attention_matches_xla_outputs_and_gradients(self):
+        x = jax.random.normal(jax.random.key(0), (2, 7, 16))
+        dy = jax.random.normal(jax.random.key(1), x.shape)
+
+        def run(backend):
+            config = Config(
+                n_embed=16,
+                n_head=4,
+                n_kv_head=2,
+                block_size=7,
+                window_size=(2, 0),
+                sdpa_implementation=backend,
+                dtype=jnp.float32,
+            )
+            layer = Attention(config, nnx.Rngs(7))
+            layer.wproj.kernel.value = jnp.eye(16)
+            y, backward = jax.vjp(lambda inputs: layer(inputs)[0], x)
+            return y, backward(dy)[0]
+
+        expected = run("xla")
+        actual = run("slow")
+        for a, b in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)

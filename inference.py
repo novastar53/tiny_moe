@@ -9,6 +9,7 @@ import jax
 import tiktoken
 
 from config import Config
+from model_sharding import validate_expert_mesh
 from tiny_moe import Tiny_MoE
 from training_checkpoint import model_config_dict, open_checkpoint, restore_model_state
 
@@ -78,8 +79,7 @@ def load_model_with_step(
         mesh = jax.sharding.Mesh(jax.devices(), ["devices"])
     with open_checkpoint(directory, step, model_only=True) as (manager, step, metadata):
         config = _inference_config(config or Config(), metadata["config"]["model"])
-        if config.n_experts % mesh.size:
-            raise ValueError("The inference device count must divide the expert count")
+        validate_expert_mesh(config, mesh)
         model = nnx.eval_shape(
             lambda: Tiny_MoE(config, nnx.Rngs(default=0, gate_noise=42))
         )

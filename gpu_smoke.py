@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""Run two synthetic Tiny MoE training steps with GPU Flash Attention."""
+"""Smoke test or benchmark synthetic Tiny MoE training with GPU Flash Attention."""
 
 import argparse
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 from time import perf_counter
@@ -14,33 +15,48 @@ import jax.numpy as jnp
 import numpy as np
 
 from config import Config
+from model_sharding import sharding_summary
 from utils import create_sharded_model, step_fn, training_transform
 
 
-def _run_steps(config: Config, mesh: jax.sharding.Mesh) -> list[dict]:
-    """Exercise the training path with one full sequence per device."""
-    if config.n_experts % mesh.size:
-        raise ValueError("The device count must divide the number of experts")
+WARMUP_STEPS = 2
+
+
+def _run_steps(
+    config: Config,
+    mesh: jax.sharding.Mesh,
+    *,
+    remat: bool = Config.default_remat_experts,
+    batch_per_device: int = 1,
+    timed_steps: int = 0,
+) -> dict:
+    """Run the smoke steps, then any requested synchronized benchmark steps."""
     model = create_sharded_model(config, mesh, nnx.Rngs(default=1337, gate_noise=42))
-    model.train(add_noise=False, load_balance_loss=True, z_loss=True)
+    model.train(
+        add_noise=False, load_balance_loss=True, z_loss=True, remat_experts=remat
+    )
     tx, _ = training_transform(model, max_lr=8e-3, warmup_steps=100)
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+    layout = sharding_summary(model, optimizer)
+    print(json.dumps({"sharding": layout}), flush=True)
     sharding = jax.sharding.NamedSharding(mesh, config.expert_partition_spec)
     rng = np.random.default_rng(1337)
     metrics = []
     # Both output projections start at zero. The second step propagates
     # gradients through the projections updated on the first step.
-    for step in (1, 2):
+    for step in range(1, WARMUP_STEPS + timed_steps + 1):
         tokens = rng.integers(
             config.vocab_size,
-            size=(mesh.size, config.block_size + 1),
+            size=(batch_per_device * mesh.size, config.block_size + 1),
             dtype=np.uint16,
         )
         x = jax.device_put(tokens[:, :-1], sharding)
         y = jax.device_put(tokens[:, 1:], sharding)
+        # Exclude host-to-device transfer from the synchronized step time.
+        jax.block_until_ready((x, y))
         start = perf_counter()
         result = step_fn(model, optimizer, x, y, return_routing=True)
-        jax.block_until_ready((result, nnx.state(model), nnx.state(optimizer)))
+        jax.block_until_ready((result, optimizer.step.value))
         seconds = perf_counter() - start
         loss, ce, balance, z_loss, routing = jax.device_get(result)
         row = {
@@ -59,6 +75,12 @@ def _run_steps(config: Config, mesh: jax.sharding.Mesh) -> list[dict]:
         print(json.dumps(row), flush=True)
         metrics.append(row)
 
+    report = {"steps": metrics, "sharding": layout}
+    if timed_steps:
+        # Capture the allocator peaks before checking the parameter arrays.
+        report["benchmark"] = _summary(
+            metrics, batch_per_device * config.block_size, mesh
+        )
     params = nnx.state(model, nnx.Param)
     if not _all_finite(params):
         raise FloatingPointError("Non-finite model parameters after update")
@@ -67,7 +89,7 @@ def _run_steps(config: Config, mesh: jax.sharding.Mesh) -> list[dict]:
         block.moe.w_proj.value
     ):
         raise RuntimeError("Attention or expert output projection did not update")
-    return metrics
+    return report
 
 
 @jax.jit
@@ -75,23 +97,29 @@ def _all_finite(params: nnx.State) -> jax.Array:
     return jnp.stack([jnp.isfinite(p).all() for p in jax.tree.leaves(params)]).all()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument(
-        "--layers", type=int, default=2, help="Transformer layers (default 2)"
-    )
-    args = parser.parse_args()
-    if not 1 <= args.layers <= Config.n_layer:
-        parser.error(f"--layers must be between 1 and {Config.n_layer}")
-    output = args.output_dir / "gpu_smoke.json"
-    if output.exists():
-        parser.error(f"Refusing to overwrite {output}")
+def _summary(
+    steps: list[dict], tokens_per_device: int, mesh: jax.sharding.Mesh
+) -> dict:
+    measured = steps[WARMUP_STEPS:]
+    seconds = sum(row["seconds"] for row in measured)
+    return {
+        "warmup_steps": WARMUP_STEPS,
+        "timed_steps": len(measured),
+        "mean_step_ms": 1000 * seconds / len(measured),
+        "tokens_per_second": mesh.size * tokens_per_device * len(measured) / seconds,
+        "peak_bytes_in_use": [
+            (device.memory_stats() or {}).get("peak_bytes_in_use")
+            for device in mesh.devices.flat
+        ],
+    }
+
+
+def _run_gpu(output: Path, args: argparse.Namespace, remat: bool) -> None:
     config = Config(n_layer=args.layers)
     if jax.default_backend() != "gpu" or config.sdpa_implementation != "flash_attn_jax":
-        parser.error("GPU smoke test requires CUDA and Flash Attention")
+        raise SystemExit("GPU training checks require CUDA and Flash Attention")
     mesh = jax.sharding.Mesh(jax.devices(), ["devices"])
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "run_id": os.environ.get("REX_RUN_ID"),
         "jax_version": jax.__version__,
@@ -102,17 +130,77 @@ def main() -> None:
         "layers": config.n_layer,
         "head_dim": config.n_embed // config.n_head,
         "block_size": config.block_size,
-        "batch_size": mesh.size,
+        "batch_size": args.batch_per_device * mesh.size,
         "vocab_size": config.vocab_size,
+        "remat_experts": remat,
     }
     print(json.dumps(report), flush=True)
     with mesh, jax.default_matmul_precision("BF16_BF16_F32"):
-        report["steps"] = _run_steps(config, mesh)
+        report.update(
+            _run_steps(
+                config,
+                mesh,
+                remat=remat,
+                batch_per_device=args.batch_per_device,
+                timed_steps=args.benchmark_steps or 0,
+            )
+        )
+    if args.benchmark_steps:
+        print(f"remat_experts={remat} {json.dumps(report['benchmark'])}", flush=True)
     report["status"] = "passed"
     with output.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2, allow_nan=False)
         f.write("\n")
-    print(f"GPU smoke test passed. Report saved to {output}")
+    print(f"GPU training checks passed. Report saved to {output}", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--benchmark-steps",
+        type=int,
+        help="Compare both modes with this many timed steps each after two warmups",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        help="Defaults to 2 for smoke, full depth for benchmarking",
+    )
+    parser.add_argument("--batch-per-device", type=int, default=1)
+    args = parser.parse_args()
+    if args.benchmark_steps is not None and args.benchmark_steps < 1:
+        parser.error("--benchmark-steps must be positive")
+    if args.batch_per_device < 1:
+        parser.error("--batch-per-device must be positive")
+    if args.layers is None:
+        args.layers = Config.n_layer if args.benchmark_steps else 2
+    if not 1 <= args.layers <= Config.n_layer:
+        parser.error(f"--layers must be between 1 and {Config.n_layer}")
+
+    if not args.benchmark_steps:
+        output = args.output_dir / "gpu_smoke.json"
+        if output.exists():
+            parser.error(f"Refusing to overwrite {output}")
+        _run_gpu(output, args, Config.default_remat_experts)
+        return
+
+    # Each JAX allocator records a process-lifetime high-water mark. Start
+    # fresh and release the first process's GPU buffers before the next run.
+    runs = [
+        (True, args.output_dir / "remat_on.json"),
+        (False, args.output_dir / "remat_off.json"),
+    ]
+    for _, output in runs:
+        if output.exists():
+            parser.error(f"Refusing to overwrite {output}")
+    context = multiprocessing.get_context("spawn")
+    for remat, output in runs:
+        worker = context.Process(target=_run_gpu, args=(output, args, remat))
+        worker.start()
+        worker.join()
+        if worker.exitcode != 0:
+            raise SystemExit(f"remat_experts={remat} failed (exit {worker.exitcode})")
 
 
 if __name__ == "__main__":

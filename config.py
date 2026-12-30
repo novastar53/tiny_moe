@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import ClassVar, Literal
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +14,9 @@ def _default_attention() -> Literal["flash_attn_jax", "xla"]:
 @dataclass(eq=True, unsafe_hash=True)
 class Config:
     """Production architecture shared by training, evaluation and generation."""
+
+    # Runtime default only. Keep it out of checkpoint architecture metadata.
+    default_remat_experts: ClassVar[bool] = True
 
     name: str = "Tiny_MoE"
     dtype: jnp.dtype = jnp.bfloat16
@@ -42,7 +45,7 @@ class Config:
     sdpa_implementation: Literal["xla", "cudnn", "flash_attn_jax", "slow"] = field(
         default_factory=_default_attention
     )
-    window_size: tuple[int, int] = (512, 0)  # (left, right) for Flash Attention
+    window_size: tuple[int, int] = (512, 0)  # Past and future radii, always causal
     value_residual_init: float = 0.5  # Initial lambda for value residual
     logit_softcap: float = (
         30.0  # Softcap for logits before cross entropy (0 to disable)
