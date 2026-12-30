@@ -25,9 +25,9 @@ from config import ABLATIONS, Config
 from training_checks import checked_losses
 from training_timing import TrainingTimer
 from training_checkpoint import (
-    new_checkpoints,
     restore_training_with_loaders,
     save_training,
+    training_checkpoints,
 )
 from dataloader import create_training_loaders
 from utils import (
@@ -56,6 +56,11 @@ parser.add_argument(
     help="Recompute expert MLP activations during backpropagation (default: on)",
 )
 parser.add_argument(
+    "--hf-repo",
+    metavar="OWNER/NAME",
+    help="Upload completed training checkpoints to an existing Hugging Face model repo",
+)
+parser.add_argument(
     "--max-cached-shards",
     type=int,
     metavar="N",
@@ -77,6 +82,18 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=1337, help="Model initialization seed")
 args = parser.parse_args()
+if args.hf_repo is not None:
+    from huggingface_hub import get_token
+    from huggingface_hub.utils import validate_repo_id
+
+    try:
+        validate_repo_id(args.hf_repo)
+    except ValueError as error:
+        parser.error(str(error))
+    if "/" not in args.hf_repo:
+        parser.error("--hf-repo requires OWNER/NAME")
+    if not get_token():
+        parser.error("--hf-repo requires HF_TOKEN or a Hugging Face login")
 if args.max_cached_shards is not None and args.max_cached_shards < 1:
     parser.error("--max-cached-shards must be a positive integer")
 
@@ -251,11 +268,23 @@ def record_duration(step: int, event: str, seconds: float) -> None:
 
 checkpoint_dir = output_dir / config.name / "checkpoints" / run_name
 train_logger.info(f"Checkpoint directory: {checkpoint_dir}")
+if args.hf_repo:
+    train_logger.info(f"Uploading checkpoints to {args.hf_repo}/checkpoints/{run_name}")
 with (
     mesh,
-    new_checkpoints(checkpoint_dir) as checkpoints,
+    training_checkpoints(checkpoint_dir, args.hf_repo) as (checkpoints, uploads),
     train_dl.prefetch(enabled=not args.no_prefetch),
 ):
+    save_checkpoint = partial(
+        save_training,
+        checkpoints,
+        m,
+        optimizer,
+        trconf,
+        train_dl,
+        val_dl,
+        uploads=uploads,
+    )
     train_losses = []
     append_to_csv(timing_path, ["step", "event", "duration_seconds"])
     append_to_csv(
@@ -398,7 +427,7 @@ with (
                 if checkpoint:
                     train_logger.info(f"Saving training checkpoint at step {step}")
                     with timer.measure(step, "checkpoint", record_duration):
-                        save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
+                        save_checkpoint()
 
         if step > initial_step and checkpoints.latest_step() != step:
             jax.block_until_ready(optimizer.step.value)
@@ -406,11 +435,7 @@ with (
             checked_losses(step, "training", result[:4])
             train_logger.info(f"Saving final training checkpoint at step {step}")
             with timer.measure(step, "checkpoint", record_duration):
-                save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
-        if stop_requested:
-            train_logger.warning(f"Training stopped at step {step}")
-        else:
-            train_logger.info("Training completed.")
+                save_checkpoint()
     finally:
         plt.figure(figsize=(7, 5))
         plt.plot(
@@ -427,3 +452,8 @@ with (
             bbox_inches="tight",
             transparent=True,
         )
+
+if stop_requested:
+    train_logger.warning(f"Training stopped at step {step}")
+else:
+    train_logger.info("Training completed.")

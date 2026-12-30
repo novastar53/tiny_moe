@@ -349,6 +349,30 @@ A resumed run gets a fresh log and checkpoint directory. The source run stays
 intact. Older standalone model or optimizer files do not contain enough state
 for this command.
 
+### Upload checkpoints to Hugging Face
+
+For an ephemeral GPU instance, choose an existing Hugging Face model repository
+and supply a write token through `HF_TOKEN` or a Hugging Face login. Use a
+private repository if the training state should stay private.
+
+```bash
+python train.py --hf-repo OWNER/NAME --max-cached-shards 3
+```
+
+After Orbax finishes each local save, a single background worker uploads the
+complete step to `checkpoints/RUN_NAME/STEP/` in one commit. This includes
+the optimizer, router RNG state and dataset cursors. Remote steps are retained.
+Omit `--hf-repo` to keep training local. The flag can change on resume.
+
+Allow disk space for three snapshots. Training keeps the newest two locally.
+When a third save completes, it waits for the oldest upload to succeed before
+evicting that local step. Transient failures get up to three attempts with
+one- and two-second delays. A permanent failure or exhausted retries leave
+the snapshot on disk and fail the run at eviction or shutdown. Graceful
+shutdown waits for queued uploads. If the instance is destroyed abruptly,
+only completed remote commits are durable. To resume on a fresh instance,
+download the run directory first and pass its local path to `--resume`.
+
 ### Load a trained model for inference
 
 Pass a run's checkpoint directory to [inference.py](inference.py). The loader

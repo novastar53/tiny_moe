@@ -11,20 +11,37 @@ import jax
 import jax.numpy as jnp
 import orbax.checkpoint as ocp
 
+from checkpoint_upload import LOCAL_CHECKPOINTS, CheckpointUploads
 from config import Config
 from model_sharding import validate_expert_mesh, verify_expert_sharding
 from training_checks import all_finite
 
 
-def new_checkpoints(directory: Path) -> ocp.CheckpointManager:
+def new_checkpoints(
+    directory: Path, *, max_to_keep: int | None = LOCAL_CHECKPOINTS
+) -> ocp.CheckpointManager:
     # Retention must never touch a previous run, including a resume source.
     directory.mkdir(parents=True, exist_ok=False)
     return ocp.CheckpointManager(
         directory,
         options=ocp.CheckpointManagerOptions(
-            max_to_keep=2, enable_async_checkpointing=False
+            max_to_keep=max_to_keep, enable_async_checkpointing=False
         ),
     )
+
+
+@contextmanager
+def training_checkpoints(
+    directory: Path, hf_repo: str | None
+) -> Iterator[tuple[ocp.CheckpointManager, CheckpointUploads | None]]:
+    if hf_repo is None:
+        with new_checkpoints(directory) as manager:
+            yield manager, None
+    else:
+        # Automatic eviction during save could race a queued upload.
+        with new_checkpoints(directory, max_to_keep=None) as manager:
+            with CheckpointUploads(manager, hf_repo) as uploads:
+                yield manager, uploads
 
 
 def model_config_dict(config: Config) -> dict:
@@ -62,7 +79,16 @@ def _state(model, optimizer) -> dict:
     }
 
 
-def save_training(manager, model, optimizer, trainer, train_dl, val_dl) -> None:
+def save_training(
+    manager,
+    model,
+    optimizer,
+    trainer,
+    train_dl,
+    val_dl,
+    *,
+    uploads: CheckpointUploads | None = None,
+) -> None:
     step = int(optimizer.step.value)
     state = _state(model, optimizer)
     # Reject invalid snapshots before Orbax can publish them or apply retention.
@@ -87,6 +113,8 @@ def save_training(manager, model, optimizer, trainer, train_dl, val_dl) -> None:
     ):
         raise RuntimeError(f"Checkpoint {step} was not saved")
     manager.wait_until_finished()
+    if uploads is not None:
+        uploads.submit(step)
 
 
 @contextmanager

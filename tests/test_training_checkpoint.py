@@ -3,6 +3,7 @@ import unittest
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from threading import Event, get_ident
 from typing import NamedTuple
 from unittest.mock import Mock, call, patch
 
@@ -16,7 +17,12 @@ from config import Config
 from dataloader import BaseDataLoader, HuggingfaceDataLoader, create_training_loaders
 from tests.fixtures import Tokens, download_shard
 from tiny_moe import Tiny_MoE
-from training_checkpoint import new_checkpoints, restore_training, save_training
+from training_checkpoint import (
+    new_checkpoints,
+    restore_training,
+    save_training,
+    training_checkpoints,
+)
 from utils import create_sharded_model, create_training_state, step_fn
 
 
@@ -319,9 +325,162 @@ class CheckpointTests(unittest.TestCase):
             np.testing.assert_array_equal(expected, actual)
             self.assert_same_state(original, resumed)
 
+    def mock_hub(self):
+        api = Mock()
+        hub = Mock()
+        hub.HfApi.return_value = api
+        self.enterContext(patch.dict("sys.modules", huggingface_hub=hub))
+        self.sleep = self.enterContext(patch("checkpoint_upload.sleep"))
+        return api.upload_folder
+
+    def test_upload_retries_and_publishes_only_the_completed_step(self):
+        upload = self.mock_hub()
+        run = self.make_run(11)
+        self.update(run)
+        upload.side_effect = [TimeoutError(), ConnectionError(), "commit"]
+        with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+            (self.root / "other.log").write_text("local only")
+            save_training(manager, *run, uploads=uploads)
+
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
+        self.assertEqual(upload.call_args_list, [upload.call_args] * 3)
+        args = upload.call_args.kwargs
+        self.assertEqual(args["repo_id"], "owner/model")
+        self.assertEqual(args["repo_type"], "model")
+        self.assertEqual(args["path_in_repo"], "checkpoints/run/1")
+        folder = self.root / "1"
+        self.assertEqual(args["folder_path"], folder)
+        files = {
+            p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()
+        }
+        self.assertEqual(set(args["allow_patterns"]), files)
+        self.assertIn("_CHECKPOINT_METADATA", files)
+        self.assertIn("default/manifest.ocdbt", files)
+        self.assertEqual(restore_training(self.root, *self.make_run(23), self.mesh), 1)
+
+    def test_slow_upload_protects_oldest_until_eviction(self):
+        upload = self.mock_hub()
+        started, release = Event(), Event()
+        main = get_ident()
+
+        def publish(**kwargs):
+            self.assertNotEqual(get_ident(), main)
+            if kwargs["folder_path"].name == "1":
+                started.set()
+                self.assertTrue(release.wait(timeout=15))
+                self.assertTrue((self.root / "1" / "_CHECKPOINT_METADATA").is_file())
+
+        upload.side_effect = publish
+        run = self.make_run(11)
+        with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+            try:
+                self.update(run)
+                save_training(manager, *run, uploads=uploads)
+                self.assertTrue(started.wait(timeout=5))
+                self.update(run)
+                save_training(manager, *run, uploads=uploads)
+                self.assertEqual(sorted(manager.all_steps()), [1, 2])
+                # Observe the exact eviction barrier while step 1 is still in flight.
+                first = uploads.pending[0][1]
+                result = first.result
+
+                def finish_upload():
+                    self.assertEqual(sorted(manager.all_steps()), [1, 2, 3])
+                    self.assertFalse(first.done())
+                    release.set()
+                    return result(timeout=10)
+
+                self.update(run)
+                with patch.object(first, "result", side_effect=finish_upload) as wait:
+                    save_training(manager, *run, uploads=uploads)
+                    wait.assert_called_once()
+                self.assertFalse((self.root / "1").exists())
+                self.assertEqual(sorted(manager.all_steps()), [2, 3])
+            finally:
+                release.set()
+        self.assertEqual(
+            [c.kwargs["folder_path"].name for c in upload.call_args_list],
+            ["1", "2", "3"],
+        )
+
+    def test_failed_upload_blocks_eviction_and_preserves_latest_save(self):
+        upload = self.mock_hub()
+        upload.side_effect = [TimeoutError()] * 3 + ["second", "third"]
+        run = self.make_run(11)
+        with self.assertRaisesRegex(RuntimeError, "Upload failed.*run/1"):
+            with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+                for _ in range(3):
+                    self.update(run)
+                    save_training(manager, *run, uploads=uploads)
+        self.assertEqual(upload.call_count, 5)
+        self.assertEqual(self.sleep.call_count, 2)
+        for step in ("1", "2", "3"):
+            self.assertTrue((self.root / step / "_CHECKPOINT_METADATA").is_file())
+        resumed = self.make_run(23)
+        self.assertEqual(restore_training(self.root, *resumed, self.mesh), 3)
+        self.assert_same_state(run, resumed)
+
+    def test_final_upload_failure_surfaces_on_shutdown_without_auth_retries(self):
+        upload = self.mock_hub()
+        error = PermissionError()
+        error.response = Mock(status_code=403)
+        upload.side_effect = error
+        run = self.make_run(11)
+        with self.assertRaisesRegex(RuntimeError, "Upload failed.*run/0"):
+            with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+                save_training(manager, *run, uploads=uploads)
+        upload.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertTrue((self.root / "0").is_dir())
+
+    def test_retry_refuses_a_replaced_checkpoint_file(self):
+        upload = self.mock_hub()
+        upload.side_effect = TimeoutError()
+        marker = self.root / "0" / "_CHECKPOINT_METADATA"
+        external = self.root.parent / "private"
+        external.write_text("private")
+
+        def replace_file(delay):
+            marker.unlink()
+            marker.symlink_to(external)
+
+        self.sleep.side_effect = replace_file
+        run = self.make_run(11)
+        with self.assertRaisesRegex(ValueError, "Unexpected checkpoint entry"):
+            with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+                save_training(manager, *run, uploads=uploads)
+        upload.assert_called_once()
+        self.assertEqual(external.read_text(), "private")
+
+    def test_rejected_local_save_never_uploads(self):
+        upload = self.mock_hub()
+        run = self.make_run(11)
+        with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+            with patch.object(manager, "save", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "was not saved"):
+                    save_training(manager, *run, uploads=uploads)
+        upload.assert_not_called()
+
+    def test_changed_checkpoint_is_never_evicted(self):
+        upload = self.mock_hub()
+        run = self.make_run(11)
+        with self.assertRaisesRegex(RuntimeError, "Refusing to evict"):
+            with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+                self.update(run)
+                save_training(manager, *run, uploads=uploads)
+                uploads.pending[0][1].result(timeout=10)
+                marker = self.root / "1" / "_CHECKPOINT_METADATA"
+                marker.write_text("externally replaced")
+                for _ in range(2):
+                    self.update(run)
+                    save_training(manager, *run, uploads=uploads)
+        self.assertEqual(marker.read_text(), "externally replaced")
+        self.assertEqual(upload.call_count, 3)
+
     def test_retention_and_latest_complete_step(self):
         run = self.make_run(11)
-        with new_checkpoints(self.root) as manager:
+        with training_checkpoints(self.root, None) as (manager, uploads):
+            self.assertIsNone(uploads)
             for _ in range(3):
                 self.update(run)
                 save_training(manager, *run)
