@@ -25,7 +25,13 @@ from training_checkpoint import (
     save_training,
     training_checkpoints,
 )
-from utils import create_sharded_model, create_training_state, step_fn
+from utils import (
+    compute_val_loss,
+    create_sharded_model,
+    create_training_state,
+    run_validation,
+    step_fn,
+)
 
 
 @dataclass
@@ -412,7 +418,51 @@ class CheckpointTests(unittest.TestCase):
         self.assertIn("default/manifest.ocdbt", files)
         self.assertEqual(restore_training(self.root, *self.make_run(23), self.mesh), 1)
 
+    def test_interrupted_validation_checkpoint_resumes_at_original_cursor(self):
+        upload = self.mock_hub()
+        run = self.make_run(11)
+        self.update(run)
+        run.val()
+        start = run.val.cursor()
+        stop = Event()
+
+        def preempt(*args):
+            losses = compute_val_loss(*args)
+            stop.set()
+            return losses
+
+        with patch("utils.compute_val_loss", side_effect=preempt) as compute:
+            metrics = run_validation(
+                run.model,
+                run.val,
+                self.sharding,
+                num_batches=50,
+                should_stop=stop.is_set,
+            )
+        self.assertIsNone(metrics)
+        compute.assert_called_once()
+        self.assertEqual(run.val.cursor(), start)
+        with training_checkpoints(
+            self.root, "owner/model", should_stop=stop.is_set
+        ) as (manager, uploads):
+            save_training(manager, *run, uploads=uploads)
+        upload.assert_called_once()
+        self.assertEqual(upload.call_args.kwargs["path_in_repo"], "checkpoints/run/1")
+        resumed = self.make_run(23)
+        self.assertEqual(restore_training(self.root, *resumed, self.mesh), 1)
+        self.assertEqual(resumed.val.cursor(), start)
+        self.assert_same_state(run, resumed)
+        np.testing.assert_array_equal(run.val(), resumed.val())
+        np.testing.assert_array_equal(self.update(run), self.update(resumed))
+        self.assert_same_state(run, resumed)
+
     def test_slow_upload_protects_oldest_until_eviction(self):
+        self.assert_upload_order(preempt=False, expected=["1", "2", "3"])
+
+    def test_preemption_promotes_latest_queued_upload_without_early_eviction(self):
+        self.assert_upload_order(preempt=True, expected=["1", "3", "2"])
+
+    def assert_upload_order(self, *, preempt, expected):
         upload = self.mock_hub()
         started, release = Event(), Event()
         main = get_ident()
@@ -426,7 +476,10 @@ class CheckpointTests(unittest.TestCase):
 
         upload.side_effect = publish
         run = self.make_run(11)
-        with training_checkpoints(self.root, "owner/model") as (manager, uploads):
+        stop = Event()
+        with training_checkpoints(
+            self.root, "owner/model", should_stop=stop.is_set
+        ) as (manager, uploads):
             try:
                 self.update(run)
                 save_training(manager, *run, uploads=uploads)
@@ -441,6 +494,8 @@ class CheckpointTests(unittest.TestCase):
                 def finish_upload():
                     self.assertEqual(sorted(manager.all_steps()), [1, 2, 3])
                     self.assertFalse(first.done())
+                    if preempt:
+                        stop.set()
                     release.set()
                     return result(timeout=10)
 
@@ -454,7 +509,7 @@ class CheckpointTests(unittest.TestCase):
                 release.set()
         self.assertEqual(
             [c.kwargs["folder_path"].name for c in upload.call_args_list],
-            ["1", "2", "3"],
+            expected,
         )
 
     def test_failed_upload_blocks_eviction_and_preserves_latest_save(self):

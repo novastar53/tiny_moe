@@ -1,3 +1,4 @@
+from collections.abc import Callable
 import os
 from typing import Optional
 import random
@@ -255,36 +256,52 @@ def compute_val_loss(model, x, y):
     return loss, ce
 
 
-def run_validation(model, val_dataloader, data_sharding, num_batches: int = 50):
-    """
-    Run validation on the model.
-
-    Args:
-        model: The model to validate
-        val_dataloader: Validation dataloader
-        data_sharding: JAX sharding for data
-        num_batches: Number of batches to validate on
-
-    Returns:
-        Tuple of (avg_loss, avg_logits_loss)
-    """
+def run_validation(
+    model,
+    val_dataloader,
+    data_sharding,
+    num_batches: int = 50,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[float, float] | None:
+    """Return mean losses, or roll back the validation cursor on interruption."""
     if num_batches < 1:
         raise ValueError("num_batches must be positive")
+    if should_stop is not None and should_stop():
+        return None
+    cursor = val_dataloader.cursor() if should_stop is not None else None
 
     # NNX clones the module structure while sharing the immutable JAX arrays.
     eval_model = nnx.clone(model)
     eval_model.eval(add_noise=False, load_balance_loss=False, z_loss=False)
     totals = jnp.zeros(2, dtype=jnp.float32)
+    previous = None
     for _ in range(num_batches):
+        if should_stop is not None and should_stop():
+            break
         batch, target = val_dataloader()
+        if should_stop is not None and should_stop():
+            break
         if batch.ndim == 3:
             batch, target = batch.squeeze(axis=0), target.squeeze(axis=0)
         batch = jax.device_put(batch, data_sharding)
         target = jax.device_put(target, data_sharding)
         totals += jnp.stack(compute_val_loss(eval_model, batch, target))
+        if should_stop is not None:
+            if should_stop():
+                break
+            # Bound GPU work already queued when preempted, without copying
+            # per-batch losses to the host. Overlap two consecutive batches.
+            if previous is not None:
+                jax.block_until_ready(previous)
+            previous = totals
+    else:
+        if should_stop is None or not should_stop():
+            loss, logits_loss = jax.device_get(totals / num_batches)
+            return float(loss), float(logits_loss)
 
-    loss, logits_loss = jax.device_get(totals / num_batches)
-    return float(loss), float(logits_loss)
+    val_dataloader.restore_cursor(cursor)
+    return None
 
 
 def make_weight_decay_mask(params: nnx.State) -> nnx.State:

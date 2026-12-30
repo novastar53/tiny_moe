@@ -10,6 +10,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from pprint import pformat
+from time import perf_counter
 from dataclasses import dataclass
 
 from matplotlib import pyplot as plt
@@ -283,12 +284,17 @@ train_logger.info(
 )
 
 # Defer termination until the optimizer and both data cursors agree.
-stop_requested = False
+stop_time = None
 
 
 def request_stop(signum, frame):
-    global stop_requested
-    stop_requested = True
+    global stop_time
+    if stop_time is None:
+        stop_time = perf_counter()
+
+
+def stop_requested() -> bool:
+    return stop_time is not None
 
 
 timing_path = log_dir / f"{run_name}_timing.csv"
@@ -305,8 +311,10 @@ if args.hf_repo:
     train_logger.info(f"Uploading checkpoints to {args.hf_repo}/checkpoints/{run_name}")
 with (
     mesh,
-    training_checkpoints(checkpoint_dir, args.hf_repo) as (checkpoints, uploads),
     train_dl.prefetch(enabled=not args.no_prefetch),
+    training_checkpoints(
+        checkpoint_dir, args.hf_repo, should_stop=stop_requested
+    ) as (checkpoints, uploads),
 ):
     save_checkpoint = partial(
         save_training,
@@ -362,13 +370,15 @@ with (
     signal.signal(signal.SIGTERM, request_stop)
     timer = TrainingTimer(initial_step)
     try:
-        while step < trconf.max_steps and not stop_requested:
+        while step < trconf.max_steps and not stop_requested():
             batch, target = train_dl()
             batch = jax.device_put(batch.squeeze(), data_sharding)
             target = jax.device_put(target.squeeze(), data_sharding)
             log_step = (step + 1) % trconf.print_interval == 0
             result = step_fn(m, optimizer, batch, target, return_routing=log_step)
             step += 1  # Python-side counter, no sync
+            if stop_requested():
+                break
 
             validate = trconf.val and step % trconf.val_interval == 0
             checkpoint = step % trconf.checkpoint_interval == 0
@@ -377,6 +387,8 @@ with (
 
             # Finish queued updates before timing validation or checkpoint I/O.
             jax.block_until_ready((result, optimizer.step.value))
+            if stop_requested():
+                break
             if log_step:
                 progress = timer.report(
                     step, trconf.max_steps, trconf.num_tokens_per_batch
@@ -442,12 +454,22 @@ with (
                         f"elapsed: {elapsed_str} | "
                         f"ETA: {eta_str}"
                     )
+                if stop_requested():
+                    break
                 if validate:
                     train_logger.info(f"Running validation at step {step}...")
                     with timer.measure(step, "validation", record_duration):
-                        val_loss, val_logits_loss = run_validation(
-                            m, val_dl, data_sharding, num_batches=trconf.val_batches
+                        metrics = run_validation(
+                            m,
+                            val_dl,
+                            data_sharding,
+                            num_batches=trconf.val_batches,
+                            should_stop=stop_requested,
                         )
+                    if metrics is None:
+                        train_logger.info(f"Interrupted validation at step {step}")
+                        break
+                    val_loss, val_logits_loss = metrics
                     checked_losses(step, "validation", (val_loss, val_logits_loss))
                     train_logger.info(
                         f"Validation | step: {step} | loss: {val_loss:.4f} | "
@@ -462,6 +484,8 @@ with (
                     with timer.measure(step, "checkpoint", record_duration):
                         save_checkpoint()
 
+        if stop_requested():
+            train_logger.warning(f"Stop requested at step {step}, finalizing checkpoints")
         if step > initial_step and checkpoints.latest_step() != step:
             jax.block_until_ready(optimizer.step.value)
             # A graceful stop or the last update can fall between logging steps.
@@ -470,23 +494,25 @@ with (
             with timer.measure(step, "checkpoint", record_duration):
                 save_checkpoint()
     finally:
-        plt.figure(figsize=(7, 5))
-        plt.plot(
-            [x[0] for x in train_losses],
-            [x[1] for x in train_losses],
-            label="train loss",
-        )
-        plt.yticks(ticks=np.arange(0, 12, 0.5))
-        plt.grid()
-        plt.legend()
-        plt.savefig(
-            log_dir / f"{run_name}_train.png",
-            dpi=300,
-            bbox_inches="tight",
-            transparent=True,
-        )
+        if not stop_requested():
+            plt.figure(figsize=(7, 5))
+            plt.plot(
+                [x[0] for x in train_losses],
+                [x[1] for x in train_losses],
+                label="train loss",
+            )
+            plt.yticks(ticks=np.arange(0, 12, 0.5))
+            plt.grid()
+            plt.legend()
+            plt.savefig(
+                log_dir / f"{run_name}_train.png",
+                dpi=300,
+                bbox_inches="tight",
+                transparent=True,
+            )
 
-if stop_requested:
+if stop_requested():
+    record_duration(step, "shutdown", perf_counter() - stop_time)
     train_logger.warning(f"Training stopped at step {step}")
 else:
     train_logger.info("Training completed.")

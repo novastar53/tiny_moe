@@ -32,7 +32,10 @@ def new_checkpoints(
 
 @contextmanager
 def training_checkpoints(
-    directory: Path, hf_repo: str | None
+    directory: Path,
+    hf_repo: str | None,
+    *,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Iterator[tuple[ocp.CheckpointManager, CheckpointUploads | None]]:
     if hf_repo is None:
         with new_checkpoints(directory) as manager:
@@ -40,7 +43,9 @@ def training_checkpoints(
     else:
         # Automatic eviction during save could race a queued upload.
         with new_checkpoints(directory, max_to_keep=None) as manager:
-            with CheckpointUploads(manager, hf_repo) as uploads:
+            with CheckpointUploads(
+                manager, hf_repo, should_stop=should_stop
+            ) as uploads:
                 yield manager, uploads
 
 

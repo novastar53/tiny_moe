@@ -68,12 +68,36 @@ class EvaluationTests(unittest.TestCase):
 
             self.model.train(add_noise=True, load_balance_loss=True, z_loss=True)
             with patch("utils.jax.device_get", wraps=jax.device_get) as transfer:
-                actual = run_validation(self.model, loader, spec, num_batches=50)
+                actual = run_validation(
+                    self.model, loader, spec, num_batches=50, should_stop=lambda: False
+                )
             transfer.assert_called_once()
             self.assertEqual(transfer.call_args.args[0].shape, (2,))
         self.assertEqual(loader.cursor(), reference.cursor())
         np.testing.assert_allclose(actual, np.mean(losses, axis=0), rtol=1e-6)
         self.assertTrue(all(isinstance(value, float) for value in actual))
+
+    def test_shutdown_skips_validation_before_reading_any_data(self):
+        loader = Tokens("val")
+        with patch("utils.nnx.clone") as clone, patch.object(
+            Tokens, "__call__"
+        ) as read:
+            metrics = run_validation(self.model, loader, None, should_stop=lambda: True)
+        self.assertIsNone(metrics)
+        clone.assert_not_called()
+        read.assert_not_called()
+
+    def test_stop_during_batch_read_restores_cursor_before_dispatch(self):
+        loader = Tokens("val")
+        loader()
+        start = loader.cursor()
+        with patch("utils.compute_val_loss") as compute:
+            metrics = run_validation(
+                self.model, loader, None, should_stop=lambda: loader.cursor() != start
+            )
+        self.assertIsNone(metrics)
+        self.assertEqual(loader.cursor(), start)
+        compute.assert_not_called()
 
     def test_validation_preserves_model_state(self):
         self.model.train(

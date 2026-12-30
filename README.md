@@ -323,9 +323,15 @@ again at the saved cursor, so the cache limit can change between runs.
 ### Checkpoints and recovery
 
 Training saves a complete Orbax checkpoint every 10,000 steps, on completion,
-and after a graceful Ctrl+C or SIGTERM. Allow the current step, any scheduled
-validation, and the save to finish. Each run keeps its two newest checkpoints.
-The log prints the checkpoint directory for that run.
+and after a graceful Ctrl+C or SIGTERM. Each run keeps its two newest
+checkpoints. The log prints the checkpoint directory for that run.
+
+On a stop request, training finishes the current optimizer update and skips
+scheduled validation. If validation is running, it stops between batches,
+restores the cursor to the start of the pass and discards partial metrics.
+At most two validation batches can be in flight. The latest completed update
+is checked and saved once. Shutdown skips the loss plot and records the time
+from the first stop request through cleanup in `*_timing.csv`.
 
 Training checks all four losses at logging, validation and checkpoint steps,
 including a final save between log entries. It also checks both validation
@@ -372,8 +378,10 @@ When a third save completes, it waits for the oldest upload to succeed before
 evicting that local step. Transient failures get up to three attempts with
 one- and two-second delays. A permanent failure or exhausted retries leave
 the snapshot on disk and fail the run at eviction or shutdown. Graceful
-shutdown waits for queued uploads. If the instance is destroyed abruptly,
-only completed remote commits are durable.
+shutdown lets an active upload finish, then gives the newest queued step
+priority over older queued steps. It drains the remaining uploads before exit.
+Allow time for pending GPU work, the local save and the upload. A forced
+termination can still lose updates since the last completed remote commit.
 
 ### Resume on a fresh GPU instance
 
