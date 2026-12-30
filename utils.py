@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from fractions import Fraction
 import os
 from typing import Optional
 import random
@@ -396,7 +397,7 @@ def inverse_sqrt_schedule(step, max_lr, warmup_steps):
 def plot_lr_schedule(
     max_steps: int,
     max_lr: float,
-    warmup_ratio: float,
+    warmup_ratio: float | Fraction,
     width: int = 80,
     height: int = 20,
 ) -> None:

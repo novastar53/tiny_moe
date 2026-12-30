@@ -81,6 +81,46 @@ class Config:
             self.load_balance_loss_coeff = self.aux_loss_coeff
 
 
+@dataclass
+class TrainerConfig:
+    """Training schedule and optimizer settings for a global batch of mB sequences."""
+
+    mB: int
+    T: int
+    num_tokens: int = 100_000_000_000
+    num_tokens_per_batch: int = field(init=False)
+    max_steps: int = field(init=False)
+    max_lr: float = 8e-3
+    min_lr: float = field(init=False)
+    max_grad_norm: float = 1.0
+    weight_decay: float = 0.1
+    adam_b1: float = 0.9
+    adam_b2: float = 0.95
+    warmup_steps: int = field(init=False)
+    print_interval: int = 100
+    val: bool = True
+    val_interval: int = 5000
+    val_batches: int = 50
+    checkpoint_interval: int = 10000
+
+    def __post_init__(self):
+        # Keep derived fields in the serialized trainer configuration for resume.
+        self.num_tokens_per_batch = self.mB * self.T
+        self.max_steps = self.num_tokens // self.num_tokens_per_batch
+        self.warmup_steps = self.max_steps // 100
+        self.min_lr = self.max_lr * 0.1
+
+    def optimizer_options(self) -> dict[str, float]:
+        return {
+            "max_lr": self.max_lr,
+            "warmup_steps": self.warmup_steps,
+            "max_grad_norm": self.max_grad_norm,
+            "adam_b1": self.adam_b1,
+            "adam_b2": self.adam_b2,
+            "weight_decay": self.weight_decay,
+        }
+
+
 # Each preset changes one setting from the default training recipe.
 ABLATIONS = {
     "baseline": {},

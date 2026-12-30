@@ -267,8 +267,16 @@ rex pull tiny-moe-bench-001 --json
 ```
 
 The two modes run sequentially in fresh processes with identical seeds and
-inputs. Each performs two warmup updates and ten timed updates. The
-`benchmark` field reports mean synchronized step time in milliseconds and
+inputs. Each performs two untimed updates and ten timed updates. All twelve
+use the ordinary training step with routing diagnostics disabled. Only the
+smoke test reports per-step overflow.
+
+Both modes use the production AdamW settings and 100 billion token schedule.
+Learning-rate warmup scales with the global batch size (30,517 steps with
+one GPU at the default benchmark batch size). The two untimed updates count
+toward that schedule. Each report records the settings in `benchmark.optimizer`.
+
+The `benchmark` field reports mean synchronized step time in milliseconds and
 total tokens per second across all GPUs. Timing excludes input transfer,
 warmups and logging. `peak_bytes_in_use` lists JAX allocator peaks per GPU
 from initialization through the final step, including warmup. A missing

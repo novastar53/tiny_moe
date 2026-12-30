@@ -14,10 +14,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from config import Config
+from config import Config, TrainerConfig
 from model_sharding import sharding_summary
 from training_checks import all_finite
-from utils import create_sharded_model, step_fn, training_transform
+from utils import create_training_state, step_fn
 
 
 WARMUP_STEPS = 2
@@ -31,13 +31,19 @@ def _run_steps(
     batch_per_device: int = 1,
     timed_steps: int = 0,
 ) -> dict:
-    """Run the smoke steps, then any requested synchronized benchmark steps."""
-    model = create_sharded_model(config, mesh, nnx.Rngs(default=1337, gate_noise=42))
+    """Run the smoke test or warm up and time ordinary training updates."""
+    smoke = timed_steps == 0
+    trainer = TrainerConfig(mB=batch_per_device * mesh.size, T=config.block_size)
+    optimizer_options = trainer.optimizer_options()
+    if smoke:
+        # Exercise the zero-initialized projections with a short LR warmup.
+        optimizer_options["warmup_steps"] = 100
+    model, optimizer, _ = create_training_state(
+        config, mesh, seed=1337, **optimizer_options
+    )
     model.train(
         add_noise=False, load_balance_loss=True, z_loss=True, remat_experts=remat
     )
-    tx, _ = training_transform(model, max_lr=8e-3, warmup_steps=100)
-    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     layout = sharding_summary(model, optimizer)
     print(json.dumps({"sharding": layout}), flush=True)
     sharding = jax.sharding.NamedSharding(mesh, config.expert_partition_spec)
@@ -48,7 +54,7 @@ def _run_steps(
     for step in range(1, WARMUP_STEPS + timed_steps + 1):
         tokens = rng.integers(
             config.vocab_size,
-            size=(batch_per_device * mesh.size, config.block_size + 1),
+            size=(trainer.mB, trainer.T + 1),
             dtype=np.uint16,
         )
         x = jax.device_put(tokens[:, :-1], sharding)
@@ -56,10 +62,12 @@ def _run_steps(
         # Exclude host-to-device transfer from the synchronized step time.
         jax.block_until_ready((x, y))
         start = perf_counter()
-        result = step_fn(model, optimizer, x, y, return_routing=True)
+        # Warm up the same static JIT variant that the benchmark measures.
+        result = step_fn(model, optimizer, x, y, return_routing=smoke)
         jax.block_until_ready((result, optimizer.step.value))
         seconds = perf_counter() - start
-        loss, ce, balance, z_loss, routing = jax.device_get(result)
+        values = jax.device_get(result)
+        loss, ce, balance, z_loss = values[:4]
         row = {
             "step": step,
             "seconds": seconds,
@@ -67,8 +75,9 @@ def _run_steps(
             "cross_entropy": float(ce),
             "load_balance_loss": float(balance),
             "z_loss": float(z_loss),
-            "overflow": float(routing["overflow"].mean()),
         }
+        if smoke:
+            row["overflow"] = float(values[4]["overflow"].mean())
         if not all(math.isfinite(v) for v in row.values()):
             raise FloatingPointError(f"Non-finite metrics at step {step}: {row}")
         if int(optimizer.step.value) != step:
@@ -82,6 +91,7 @@ def _run_steps(
         report["benchmark"] = _summary(
             metrics, batch_per_device * config.block_size, mesh
         )
+        report["benchmark"]["optimizer"] = optimizer_options
     params = nnx.state(model, nnx.Param)
     if not all_finite(params):
         raise FloatingPointError("Non-finite model parameters after update")

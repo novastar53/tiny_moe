@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import utils
+from config import TrainerConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -62,7 +63,7 @@ class RemoteTrainingTests(unittest.TestCase):
             patch("jax.config.update"),
             patch("logging_config.setup_logging") as logging,
             patch.object(utils, "generate_readable_code", return_value="test"),
-            patch.object(utils, "plot_lr_schedule"),
+            patch.object(utils, "plot_lr_schedule") as plot,
             patch.object(
                 utils, "create_training_state", return_value=(None, None, 0)
             ) as state,
@@ -77,7 +78,19 @@ class RemoteTrainingTests(unittest.TestCase):
                 runpy.run_path(str(ROOT / "train.py"))
             self.assertEqual(logging.call_args.args[0], self.artifacts)
             self.assertIn("--hf-repo=owner/model", args)
-            self.assertEqual(state.call_args.kwargs["abstract"], remote.called)
+            config, mesh = state.call_args.args
+            trainer = TrainerConfig(mB=8 * mesh.size, T=config.block_size)
+            schedule = plot.call_args.kwargs
+            self.assertEqual(
+                schedule["max_steps"] * schedule["warmup_ratio"], trainer.warmup_steps
+            )
+            state.assert_called_once_with(
+                config,
+                mesh,
+                seed=1337,
+                abstract=remote.called,
+                **trainer.optimizer_options(),
+            )
             return loaders, remote
 
     def test_fresh_training_uses_bounded_cache_and_uploads(self):

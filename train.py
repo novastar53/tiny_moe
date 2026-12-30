@@ -8,11 +8,11 @@ import json
 import signal
 from contextlib import nullcontext
 from datetime import datetime
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from pprint import pformat
 from time import perf_counter
-from dataclasses import dataclass
 
 from matplotlib import pyplot as plt
 
@@ -25,7 +25,7 @@ import optax
 from checkpoint_download import hf_run_name, remote_checkpoint
 from logging_config import setup_logging
 from model_sharding import sharding_summary, validate_expert_mesh
-from config import ABLATIONS, Config
+from config import ABLATIONS, Config, TrainerConfig
 from training_checks import checked_losses
 from training_timing import TrainingTimer
 from training_checkpoint import (
@@ -198,31 +198,7 @@ jax.config.update("jax_default_matmul_precision", "BF16_BF16_F32")
 train_logger.info(f"Ablation: {args.ablation}")
 train_logger.info(f"Model config:\n{pformat(config)}")
 
-# Set up training config
-
-
-@dataclass
-class TrainerConfig:
-    num_tokens: int = int(100e9)
-    mB: int = 8 * num_devices
-    T: int = config.block_size
-    num_tokens_per_batch: int = mB * T
-    max_steps: int = int(num_tokens // num_tokens_per_batch)
-    max_lr: float = 8e-3
-    min_lr: float = max_lr * 0.1
-    max_grad_norm: float = 1.0  # Clip gradients to this norm
-    weight_decay: float = 0.1  # Weight decay for adamw
-    adam_b1: float = 0.9
-    adam_b2: float = 0.95
-    warmup_steps: int = max_steps // 100
-    print_interval: int = 100
-    val: bool = True
-    val_interval: int = 5000
-    val_batches: int = 50  # Number of batches to use for validation
-    checkpoint_interval: int = 10000
-
-
-trconf = TrainerConfig()
+trconf = TrainerConfig(mB=8 * num_devices, T=config.block_size)
 if args.checkpoint_interval is not None:
     trconf.checkpoint_interval = args.checkpoint_interval
 
@@ -239,12 +215,7 @@ m, optimizer, weight_decay_param_count = create_training_state(
     mesh,
     seed=args.seed,
     abstract=resuming,
-    max_lr=trconf.max_lr,
-    warmup_steps=trconf.warmup_steps,
-    max_grad_norm=trconf.max_grad_norm,
-    adam_b1=trconf.adam_b1,
-    adam_b2=trconf.adam_b2,
-    weight_decay=trconf.weight_decay,
+    **trconf.optimizer_options(),
 )
 train_logger.info(f"Weight decay param count: {weight_decay_param_count:,}")
 train_logger.info(f"Training config:\n{pformat(trconf)}")
@@ -259,7 +230,8 @@ print("="*60 + "\n")
 plot_lr_schedule(
     max_steps=trconf.max_steps,
     max_lr=trconf.max_lr,
-    warmup_ratio=trconf.warmup_steps / trconf.max_steps,
+    # A float round trip can truncate the displayed warmup by one update.
+    warmup_ratio=Fraction(trconf.warmup_steps, trconf.max_steps),
     width=100,
     height=20,
 )

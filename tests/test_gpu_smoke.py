@@ -41,6 +41,7 @@ class GpuSmokeTests(unittest.TestCase):
             results = gpu_smoke._run_steps(self.config, mesh)["steps"]
             self.assertEqual([row["step"] for row in results], [1, 2])
             self.assertTrue(all(row["cross_entropy"] > 0 for row in results))
+            self.assertTrue(all(0 <= row["overflow"] <= 1 for row in results))
             for loss, error in [
                 (float("nan"), FloatingPointError),
                 (1.0, RuntimeError),
@@ -51,6 +52,35 @@ class GpuSmokeTests(unittest.TestCase):
                 ), self.assertRaises(error):
                     gpu_smoke._run_steps(self.config, mesh)
 
+    def test_optimizer_schedule_uses_global_batch_and_preserves_short_smoke(self):
+        config = Config()
+        for devices, batch, timed, warmup in (
+            (1, 8, 10, 30_517),
+            (2, 8, 10, 15_258),
+            (2, 4, 1, 30_517),
+            (1, 1, 0, 100),
+        ):
+            mesh = Mock(size=devices)
+            with self.subTest(devices=devices, batch=batch, timed=timed), patch(
+                "gpu_smoke.create_training_state", side_effect=StopIteration
+            ) as create:
+                # Inspect the full-size recipe before any model allocation.
+                with self.assertRaises(StopIteration):
+                    gpu_smoke._run_steps(
+                        config, mesh, batch_per_device=batch, timed_steps=timed
+                    )
+                create.assert_called_once_with(
+                    config,
+                    mesh,
+                    seed=1337,
+                    max_lr=8e-3,
+                    warmup_steps=warmup,
+                    max_grad_norm=1.0,
+                    adam_b1=0.9,
+                    adam_b2=0.95,
+                    weight_decay=0.1,
+                )
+
     def test_benchmark_uses_identical_batches_and_excludes_warmup(self):
         mesh = jax.sharding.Mesh(jax.devices(), ["devices"])
         losses = []
@@ -60,7 +90,7 @@ class GpuSmokeTests(unittest.TestCase):
                 with patch(
                     "gpu_smoke.perf_counter",
                     side_effect=[0, 9, 10, 15, 16, 16.25, 17, 17.75],
-                ):
+                ), patch("gpu_smoke.step_fn", wraps=gpu_smoke.step_fn) as step:
                     result = gpu_smoke._run_steps(
                         self.config,
                         mesh,
@@ -68,7 +98,16 @@ class GpuSmokeTests(unittest.TestCase):
                         batch_per_device=2,
                         timed_steps=2,
                     )
+                self.assertEqual(
+                    [c.kwargs["return_routing"] for c in step.call_args_list],
+                    [False] * 4,
+                )
+                self.assertTrue(all("overflow" not in row for row in result["steps"]))
                 summary = result["benchmark"]
+                self.assertEqual(
+                    summary["optimizer"]["warmup_steps"],
+                    100_000_000_000 // (2 * mesh.size * self.config.block_size) // 100,
+                )
                 self.assertEqual(summary["timed_steps"], 2)
                 self.assertEqual(summary["mean_step_ms"], 500)
                 self.assertEqual(summary["tokens_per_second"], 2 * mesh.size * 2 * 16)
