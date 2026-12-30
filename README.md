@@ -258,6 +258,47 @@ python gpu_smoke.py --benchmark-steps 10 --layers 4 --batch-per-device 2 \
     --output-dir /tmp/tiny-moe-bench-001
 ```
 
+### Production training with rex
+
+The `train` profile runs the full FineWeb schedule with the default model,
+expert rematerialization and a three-shard training cache. It requests one
+idle CUDA GPU with 70 GiB free VRAM, 32 GiB available RAM and 80 GiB free
+disk. These are initial screening thresholds. Check the
+[benchmark](#benchmarking-expert-rematerialization-with-rex) on your hardware.
+For multiple GPUs add `--set resources.gpu_count=2` (or 4 or 8) to each
+command, keeping the same count on resume.
+
+Use a pushed revision containing the training changes. On the worker,
+authenticate the SSH user with Hugging Face and grant read and write access
+to an existing model repository. Keep tokens out of `remote.toml` and
+`--set` because rex records the configuration. Replace `OWNER/NAME` below.
+The inner quotes are required for TOML string values.
+
+```bash
+rex match --config remote.toml --profile train --host gpu-server
+rex start --config remote.toml --profile train --host gpu-server \
+    --run-id tiny-moe-train-001 --set 'run.env.TINY_MOE_HF_REPO="OWNER/NAME"'
+rex stream tiny-moe-train-001
+```
+
+Record the training run name from the `Run:` line in the stream. Each launch
+gets its own checkpoint directory under `checkpoints/RUN_NAME/` on the Hub.
+To resume on a new worker, use the previous training run name for `RUN_NAME`
+and a fresh rex ID. The command below selects the latest complete checkpoint.
+Append `--set 'run.env.TINY_MOE_RESUME_STEP="10000"'` to require an exact step.
+
+```bash
+rex start --config remote.toml --profile train --host gpu-server \
+    --run-id tiny-moe-train-002 --set 'run.env.TINY_MOE_HF_REPO="OWNER/NAME"' \
+    --set 'run.env.TINY_MOE_RESUME_HF="RUN_NAME"'
+```
+
+Add `--dry-run` to either start command to inspect the plan offline.
+Before releasing the worker, confirm the latest checkpoint reached the Hub.
+Use `rex pull tiny-moe-train-001 --json` with the appropriate rex ID to
+retrieve the console logs, metric CSVs and any final loss plot. Checkpoints
+and dataset shards stay out of the pull.
+
 ### Profiling expert memory and communication
 
 The following commands compare both modes with a small synthetic model,

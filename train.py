@@ -77,6 +77,11 @@ parser.add_argument(
     help="Upload completed training checkpoints to an existing Hugging Face model repo",
 )
 parser.add_argument(
+    "--log-dir",
+    type=Path,
+    help="Directory for logs, metrics and plots (checkpoints stay in training_runs)",
+)
+parser.add_argument(
     "--max-cached-shards",
     type=int,
     metavar="N",
@@ -137,7 +142,7 @@ output_dir = Path("training_runs").absolute()
 timestamp = datetime.now().strftime("%Y%m%d")
 random_code = generate_readable_code()
 run_name = f"run_{timestamp}_{random_code}"
-log_dir = output_dir / config.name / "logs"
+log_dir = args.log_dir or output_dir / config.name / "logs"
 log_dir.mkdir(parents=True, exist_ok=True)
 train_logger = setup_logging(log_dir, f"output_{run_name}")
 train_logger.info(f"Run: {run_name}")
