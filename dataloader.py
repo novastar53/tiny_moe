@@ -127,35 +127,31 @@ start pos:      {start_shard_pos}
         return len(self.shards) * self.shard_size
 
     def __call__(self):
-        # preallocate buffer
-        buf_size = self.B * self.T * self.D + 1
-        buf = np.zeros((buf_size,), dtype=np.uint16)
+        # The final target is also the first input of the next batch.
+        buf = np.empty(self.B * self.T * self.D + 1, dtype=np.uint16)
+        saved = self.cur_shard, self.shard_pos, self.shard, self.shard_size
+        try:
+            pos = 0
+            while pos < buf.size:
+                if not self.shard_size or not 0 <= self.shard_pos <= self.shard_size:
+                    raise ValueError("Empty shard or invalid token offset")
+                count = min(self.shard_size - self.shard_pos, buf.size - pos)
+                buf[pos : pos + count] = self.shard[
+                    self.shard_pos : self.shard_pos + count
+                ]
+                pos += count
+                if pos == buf.size:
+                    self.shard_pos += count - 1
+                    break
 
-        if self.shard_pos + buf_size < self.shard_size:
-            buf[:] = self.shard[self.shard_pos : self.shard_pos + buf_size]
-            self.shard_pos += buf_size
-        else:
-            # Roll back the entire batch if a later shard fails to load.
-            saved = self.cur_shard, self.shard_pos, self.shard, self.shard_size
-            try:
-                pos = 0
-                while pos < buf_size:
-                    if not self.shard_size or not 0 <= self.shard_pos <= self.shard_size:
-                        raise ValueError("Empty shard or invalid token offset")
-                    count = min(self.shard_size - self.shard_pos, buf_size - pos)
-                    buf[pos : pos + count] = self.shard[
-                        self.shard_pos : self.shard_pos + count
-                    ]
-                    pos += count
-                    self.shard_pos += count
-                    if self.shard_pos == self.shard_size:
-                        self.cur_shard += 1
-                        self.shard = self._load_shard()
-                        self.shard_size = len(self.shard)
-                        self.shard_pos = 0
-            except Exception:
-                self.cur_shard, self.shard_pos, self.shard, self.shard_size = saved
-                raise
+                self.cur_shard += 1
+                self.shard = self._load_shard()
+                self.shard_size = len(self.shard)
+                self.shard_pos = 0
+        except Exception:
+            # A failed read, including the final target, must be retryable.
+            self.cur_shard, self.shard_pos, self.shard, self.shard_size = saved
+            raise
 
         X = buf[:-1].reshape((self.D, self.B, self.T))
         Y = buf[1:].reshape((self.D, self.B, self.T))

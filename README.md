@@ -301,8 +301,12 @@ be resumed without downloading the first shard. Once restoration succeeds,
 the FineWeb loader reads or downloads one training shard ahead on a background
 thread. This can use one additional shard of host memory. Use
 `python train.py --no-prefetch` for synchronous reads.
-The cursor advances only when training consumes a batch. A failed shard read
-raises an exception when the batch needs it and restores the previous cursor.
+For a batch of N inputs, the loader reads N + 1 tokens and advances by N.
+The last target becomes the next batch's first input, including across shard
+boundaries and dataset wraparound. Existing checkpoints resume at their exact
+saved offsets and use this advancement rule from the first resumed batch.
+Prefetching leaves the cursor unchanged. A failed shard read raises an
+exception when the batch needs it and restores the previous cursor.
 Shutdown waits for an active read or download to finish.
 
 ### Bounded training shard cache
@@ -443,9 +447,9 @@ python eval.py \
 Each run starts at token zero of `fineweb_val_000000.bin`. Use `--data-dir`
 to change the default directory (`datasets/fineweb-edu/fineweb100B`) and
 `--no-download` to require a local shard. Keep the global batch size and
-batch count fixed when comparing steps. Like training, each batch consumes
-one extra token for the shifted targets. The evaluator rejects requests
-that would repeat tokens by wrapping around the shard.
+batch count fixed when comparing steps. Scoring N targets requires N + 1
+consecutive tokens across the entire evaluation. The evaluator rejects
+requests that would wrap around the shard.
 
 With the default context of 4,096 tokens, the command above scores 1,638,400
 targets. The CSV records the restored step and validation settings. Its

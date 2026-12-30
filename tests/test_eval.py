@@ -43,9 +43,7 @@ class EvaluationTests(unittest.TestCase):
             gate = block.moe.router_gate
             gate.kernel.value = jnp.zeros_like(gate.kernel.value)
             gate.bias.value = jnp.zeros(8).at[2 * i : 2 * i + 2].set(2.0)
-        data = np.random.default_rng(7).integers(
-            0, 32, 2 * (8 * 8 + 1), dtype=np.uint16
-        )
+        data = np.random.default_rng(7).integers(0, 32, 2 * 8 * 8 + 1, dtype=np.uint16)
         header = np.zeros(BIN_HEADER_SIZE, np.int32)
         header[:3] = BIN_MAGIC_NUMBER, 1, len(data)
         with self.shard.open("xb") as f:
@@ -158,6 +156,21 @@ class EvaluationTests(unittest.TestCase):
             metrics["entropy"], float(-np.sum(p * np.log(p))), places=5
         )
         self.assertAlmostEqual(metrics["top_k_mass"], p[:2].sum(), places=5)
+
+    def test_evaluation_checks_through_the_last_target_only(self):
+        kwargs = dict(data_dir=self.root, num_batches=2, batch_size=8, download=False)
+        tokens = np.zeros(130, np.uint16)
+        tokens[129] = self.config.vocab_size
+        with patch.object(HuggingfaceDataLoader, "_read_shard", return_value=tokens):
+            self.assertEqual(evaluate(self.model, **kwargs)["tokens"], 128)
+            tokens[128] = self.config.vocab_size
+            with self.assertRaisesRegex(ValueError, "vocabulary"):
+                evaluate(self.model, **kwargs)
+        with patch.object(
+            HuggingfaceDataLoader, "_read_shard", return_value=tokens[:128]
+        ):
+            with self.assertRaisesRegex(ValueError, "wraps"):
+                evaluate(self.model, **kwargs)
 
     def test_invalid_budget_or_missing_shard(self):
         for count in (0, 3):

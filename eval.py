@@ -76,15 +76,15 @@ def evaluate(
         quiet=True,
         download=download,
     )
-    # The training loader consumes one extra token per batch for shifted targets.
-    stride = batch_size * length + 1
-    available = loader.shard_size // stride
+    # Adjacent batches share one token. Only the final target needs extra space.
+    stride = batch_size * length
+    available = (loader.shard_size - 1) // stride
     if num_batches > available:
         raise ValueError(
             f"Requested {num_batches} batches, but only {available} fit before "
             "the validation shard wraps. Reduce --num-batches or --batch-size."
         )
-    if loader.shard[: num_batches * stride].max() >= model.config.vocab_size:
+    if loader.shard[: num_batches * stride + 1].max() >= model.config.vocab_size:
         raise ValueError("Validation tokens exceed the model vocabulary")
 
     mesh = model_mesh(model)

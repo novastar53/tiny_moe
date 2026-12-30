@@ -21,7 +21,7 @@ class TrainingShardCacheTests(unittest.TestCase):
         return HuggingfaceDataLoader(
             self.root,
             1,
-            90,
+            91,
             1,
             label="train",
             quiet=True,
@@ -71,8 +71,10 @@ class TrainingShardCacheTests(unittest.TestCase):
                 self.assertEqual(loader.cur_shard, (current - 1) % 5)
                 x, y = loader()
                 tokens = (np.arange(91) + (current - 1) % 5 + 1) % 32
-                np.testing.assert_array_equal(x.ravel(), tokens[:-1])
-                np.testing.assert_array_equal(y.ravel(), tokens[1:])
+                np.testing.assert_array_equal(x.ravel(), tokens)
+                np.testing.assert_array_equal(
+                    y.ravel(), np.r_[tokens[1:], current % 5 + 1]
+                )
 
     def test_single_slot_and_validation_and_existing_shards(self):
         user_file = self.root / "fineweb_train_000001.bin"
@@ -84,7 +86,7 @@ class TrainingShardCacheTests(unittest.TestCase):
         )
         original = user_file.read_bytes()
         train, val = create_training_loaders(
-            dirpath=str(self.root), batch_size=1, block_size=90, max_cached_shards=1
+            dirpath=str(self.root), batch_size=1, block_size=91, max_cached_shards=1
         )
         val_file = self.root / val.cursor()["filename"]
         saved = val_file.read_bytes()
@@ -112,7 +114,7 @@ class TrainingShardCacheTests(unittest.TestCase):
         self.assertEqual(loader.cursor(), before)
         self.assertEqual(self.cached(loader), [1, 2])
         self.hub.hf_hub_download.side_effect = download_shard
-        np.testing.assert_array_equal(loader()[0].ravel(), (np.arange(90) + 2) % 32)
+        np.testing.assert_array_equal(loader()[0].ravel(), (np.arange(91) + 2) % 32)
         self.assertEqual(self.cached(loader), [2, 3])
 
     def test_untracked_and_replaced_files_are_never_evicted(self):

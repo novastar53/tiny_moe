@@ -55,12 +55,12 @@ class PrefetchTests(unittest.TestCase):
             header.tofile(f)
             (np.arange(size - missing, dtype=np.uint16) + 100 * number).tofile(f)
 
-    def loader(self, length=6, *, cursor=None):
+    def loader(self, length=6, *, cursor=None, batch_size=1, devices=1):
         return HuggingfaceDataLoader(
             self.directory,
-            1,
+            batch_size,
             length,
-            1,
+            devices,
             label="train",
             download=False,
             num_train_shards=3,
@@ -68,12 +68,66 @@ class PrefetchTests(unittest.TestCase):
             cursor=cursor,
         )
 
+    def test_consecutive_batches_match_circular_token_stream(self):
+        # Independent reference for three unequal shards, including the transition
+        # from the last token of the dataset back to the first.
+        stream = np.r_[100:111, 200:217, 300:313]
+        for prefetch in (False, True):
+            for shape in ((1, 1, 4), (2, 2, 3), (1, 1, 27), (1, 1, 47)):
+                devices, batch, length = shape
+                loader = self.loader(length, batch_size=batch, devices=devices)
+                size = devices * batch * length
+                with self.subTest(prefetch=prefetch, shape=shape), loader.prefetch(
+                    enabled=prefetch
+                ):
+                    for start in range(0, 3 * len(stream), size):
+                        window = stream[(start + np.arange(size + 1)) % len(stream)]
+                        x, y = loader()
+                        np.testing.assert_array_equal(x, window[:-1].reshape(shape))
+                        np.testing.assert_array_equal(y, window[1:].reshape(shape))
+
+    def test_last_target_at_shard_end_does_not_open_next_shard(self):
+        loader = self.loader(10)
+        with patch.object(loader, "_read_shard", wraps=loader._read_shard) as read:
+            _, y = loader()
+            read.assert_not_called()
+            self.assertEqual((loader.cur_shard, loader.shard_pos), (0, 10))
+            x, _ = loader()
+            self.assertEqual(x.flat[0], y.flat[-1])
+            self.assertEqual(x.flat[1], 200)
+            read.assert_called_once_with("fineweb_train_000002.bin")
+
+    def test_final_target_alone_crosses_shard_and_retries_after_failed_prefetch(self):
+        self.write_shard(2, 17, missing=1)
+        loader = self.loader(11)
+        before = loader.cursor()
+        with loader.prefetch():
+            with self.assertRaisesRegex(ValueError, "Invalid shard length"):
+                loader()
+            self.assertEqual(loader.cursor(), before)
+        self.write_shard(2, 17)
+        with loader.prefetch():
+            x, y = loader()
+            np.testing.assert_array_equal(x.ravel(), np.arange(100, 111))
+            self.assertEqual(y.flat[-1], 200)
+            self.assertEqual((loader.cur_shard, loader.shard_pos), (1, 0))
+            self.assertEqual(loader()[0].flat[0], 200)
+
+    def test_existing_cursor_keeps_its_exact_offset_then_advances_by_input_count(self):
+        # Older loaders consumed seven tokens for six predictions.
+        saved = self.loader().cursor() | {"position": 7}
+        loader = self.loader(cursor=saved)
+        x, y = loader()
+        np.testing.assert_array_equal(x.ravel(), [107, 108, 109, 110, 200, 201])
+        self.assertEqual((loader.cur_shard, loader.shard_pos), (1, 2))
+        self.assertEqual(loader()[0].flat[0], y.flat[-1])
+
     def test_resume_at_offset_with_prefetch_and_wraparound(self):
         original = self.loader()
         original()
         original()
         cursor = original.cursor()
-        self.assertEqual((cursor["shard"], cursor["position"]), (1, 3))
+        self.assertEqual((cursor["shard"], cursor["position"]), (1, 1))
         resumed = self.loader(cursor=cursor)
         with resumed.prefetch():
             for _ in range(8):

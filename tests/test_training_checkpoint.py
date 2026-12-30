@@ -298,6 +298,52 @@ class CheckpointTests(unittest.TestCase):
                     )
                     self.assert_same_state(original, resumed)
 
+    def test_checkpoint_replays_targets_at_both_ends_of_a_shard(self):
+        make_loaders = partial(
+            create_training_loaders,
+            dirpath=str(self.root.parent),
+            batch_size=8,
+            block_size=8,
+            download=False,
+        )
+
+        def tokens(name):
+            if "val" in name:
+                return np.arange(65, dtype=np.uint16) % 32
+            number = int(Path(name).stem.rsplit("_", 1)[1])
+            return (np.arange(64, dtype=np.uint16) + number) % 32
+
+        with patch.object(HuggingfaceDataLoader, "_read_shard", side_effect=tokens):
+            train, val = make_loaders()
+            run = self.make_run(11)._replace(train=train, val=val)
+            self.update(run)
+            _, val_targets = val()
+            # The 65th token starts train shard 2 and ends the validation shard.
+            self.assertEqual((train.cur_shard, train.shard_pos), (1, 0))
+            self.assertEqual((val.cur_shard, val.shard_pos), (0, 64))
+            with new_checkpoints(self.root) as manager:
+                save_training(manager, *run)
+
+            resumed = self.make_run(23)
+            step, train_dl, val_dl = training_checkpoint.restore_training_with_loaders(
+                self.root,
+                resumed.model,
+                resumed.optimizer,
+                self.trainer,
+                self.mesh,
+                make_loaders,
+            )
+            self.assertEqual(step, 1)
+            self.assertEqual(train_dl.cursor(), train.cursor())
+            self.assertEqual(val_dl.cursor(), val.cursor())
+            with train_dl.prefetch():
+                x, y = train_dl()
+                np.testing.assert_array_equal(x.ravel(), (np.arange(64) + 2) % 32)
+                self.assertEqual(y.flat[-1], 3)
+            x, y = val_dl()
+            self.assertEqual(x.flat[0], val_targets.flat[-1])
+            np.testing.assert_array_equal(y.ravel(), np.arange(64) % 32)
+
     def test_resume_redownloads_evicted_shard_at_saved_offset(self):
         make_loaders = partial(
             create_training_loaders,
@@ -312,9 +358,11 @@ class CheckpointTests(unittest.TestCase):
             original = self.make_run(11)._replace(train=train, val=val)
             self.update(original)
             self.update(original)
-            val()
+            _, val_targets = val()
             saved = train.cursor()
-            self.assertEqual(saved["position"], 39)
+            # Two updates consume 128 inputs across 91-token shards.
+            self.assertEqual((saved["shard"], saved["position"]), (1, 37))
+            self.assertEqual(val.cursor()["position"], 64)
             with new_checkpoints(self.root) as manager:
                 save_training(manager, *original)
 
@@ -335,9 +383,17 @@ class CheckpointTests(unittest.TestCase):
             download.assert_called_once()
             self.assertEqual(download.call_args.kwargs["filename"], saved["filename"])
             with train.prefetch():
-                for x, y in expected:
-                    np.testing.assert_array_equal(train(), x)
-                    np.testing.assert_array_equal(val(), y)
+                # The last training target was token 37 of shard number 2.
+                train_tail = (37 + 2) % self.config.vocab_size
+                val_tail = val_targets.flat[-1]
+                for expected_train, expected_val in expected:
+                    x, y = train()
+                    vx, vy = val()
+                    self.assertEqual(x.flat[0], train_tail)
+                    self.assertEqual(vx.flat[0], val_tail)
+                    np.testing.assert_array_equal((x, y), expected_train)
+                    np.testing.assert_array_equal((vx, vy), expected_val)
+                    train_tail, val_tail = y.flat[-1], vy.flat[-1]
             self.assertEqual(train.cursor(), original.train.cursor())
             self.assertEqual(val.cursor(), original.val.cursor())
 
