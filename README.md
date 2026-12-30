@@ -297,12 +297,28 @@ python gpu_smoke.py --benchmark-steps 10 --layers 4 --batch-per-device 2 \
 ### Production training with rex
 
 The `train` profile runs the full FineWeb schedule with the default model,
-expert rematerialization and a three-shard training cache. It requests one
-idle CUDA GPU with 70 GiB free VRAM, 32 GiB available RAM and 80 GiB free
-disk. These are initial screening thresholds. Check the
+expert rematerialization and a three-shard training cache. It uses 16 sequences
+per GPU and sets `XLA_CLIENT_MEM_FRACTION=0.95` with preallocation disabled.
+Direct `python train.py` runs default to 8 sequences per device. Use
+`--batch-per-device 16` to match the production batch size.
+
+The profile requests one idle CUDA GPU with 70 GiB free VRAM, 32 GiB
+available RAM and 80 GiB free disk. These are initial screening thresholds.
+Check the
 [benchmark](#benchmarking-expert-rematerialization-with-rex) on your hardware.
-For multiple GPUs add `--set resources.gpu_count=2` (or 4 or 8) to each
-command, keeping the same count on resume.
+For multiple GPUs on one host, add `--set resources.gpu_count=2` (or 4 or 8)
+to each command. Eight GPUs give one expert per GPU per layer and a global
+batch of 128 sequences (524,288 tokens). Preview the plan offline with
+
+```bash
+rex start --config remote.toml --profile train --host gpu-server \
+    --run-id tiny-moe-train-8gpu --set resources.gpu_count=8 \
+    --set 'run.env.TINY_MOE_HF_REPO="OWNER/NAME"' --dry-run
+```
+
+Keep the same GPU count and batch size on resume. For checkpoints trained
+with the old profile, add `--set 'run.env.TINY_MOE_BATCH_PER_DEVICE="8"'`
+to the resume command.
 
 Use a pushed revision containing the training changes. On the worker,
 authenticate the SSH user with Hugging Face and grant read and write access

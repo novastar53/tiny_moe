@@ -33,6 +33,7 @@ class RemoteTrainingTests(unittest.TestCase):
             env={
                 "UV_PROJECT_ENVIRONMENT": str(self.work),
                 "REX_ARTIFACTS": str(self.artifacts),
+                **self.profile["run"]["env"],
                 **overrides,
             },
             capture_output=True,
@@ -40,7 +41,7 @@ class RemoteTrainingTests(unittest.TestCase):
             timeout=10,
         )
 
-    def train(self, **overrides):
+    def train(self, expected_batch=16, **overrides):
         process = self.launch(TINY_MOE_HF_REPO="owner/model", **overrides)
         self.assertEqual(process.returncode, 0, process.stderr)
         args = process.stdout.removesuffix("\0").split("\0")
@@ -79,7 +80,7 @@ class RemoteTrainingTests(unittest.TestCase):
             self.assertEqual(logging.call_args.args[0], self.artifacts)
             self.assertIn("--hf-repo=owner/model", args)
             config, mesh = state.call_args.args
-            trainer = TrainerConfig(mB=8 * mesh.size, T=config.block_size)
+            trainer = TrainerConfig(mB=expected_batch * mesh.size, T=config.block_size)
             schedule = plot.call_args.kwargs
             self.assertEqual(
                 schedule["max_steps"] * schedule["warmup_ratio"], trainer.warmup_steps
@@ -91,7 +92,23 @@ class RemoteTrainingTests(unittest.TestCase):
                 abstract=remote.called,
                 **trainer.optimizer_options(),
             )
+            if loaders.called:
+                self.assertEqual(loaders.call_args.kwargs["batch_size"], trainer.mB)
             return loaders, remote
+
+    def test_production_memory_limit(self):
+        self.assertEqual(self.profile["run"]["env"]["XLA_CLIENT_MEM_FRACTION"], "0.95")
+
+    def test_batch_override_for_older_checkpoints(self):
+        self.train(
+            expected_batch=8, TINY_MOE_BATCH_PER_DEVICE="8", TINY_MOE_RESUME_HF="old"
+        )
+
+    def test_invalid_batch_per_device(self):
+        for value in ("", "0", "-1", "1.5"):
+            with self.subTest(value=value), self.assertRaises(SystemExit) as error:
+                self.train(TINY_MOE_BATCH_PER_DEVICE=value)
+            self.assertEqual(error.exception.code, 2)
 
     def test_fresh_training_uses_bounded_cache_and_uploads(self):
         loaders, remote = self.train()

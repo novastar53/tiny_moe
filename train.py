@@ -67,6 +67,13 @@ parser.add_argument(
     help="Select a checkpoint for --resume or --resume-hf (default: latest complete)",
 )
 parser.add_argument(
+    "--batch-per-device",
+    type=int,
+    default=8,
+    metavar="N",
+    help="Sequences per device per optimizer update (default: 8)",
+)
+parser.add_argument(
     "--stop-after-steps",
     type=int,
     metavar="N",
@@ -116,6 +123,8 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=1337, help="Model initialization seed")
 args = parser.parse_args()
+if args.batch_per_device < 1:
+    parser.error("--batch-per-device must be a positive integer")
 if args.stop_after_steps is not None and args.stop_after_steps < 1:
     parser.error("--stop-after-steps must be a positive integer")
 if args.checkpoint_interval is not None and args.checkpoint_interval < 1:
@@ -198,7 +207,7 @@ jax.config.update("jax_default_matmul_precision", "BF16_BF16_F32")
 train_logger.info(f"Ablation: {args.ablation}")
 train_logger.info(f"Model config:\n{pformat(config)}")
 
-trconf = TrainerConfig(mB=8 * num_devices, T=config.block_size)
+trconf = TrainerConfig(mB=args.batch_per_device * num_devices, T=config.block_size)
 if args.checkpoint_interval is not None:
     trconf.checkpoint_interval = args.checkpoint_interval
 
@@ -372,8 +381,8 @@ with (
     try:
         while step < stop_step and not stop_requested():
             batch, target = train_dl()
-            batch = jax.device_put(batch.squeeze(), data_sharding)
-            target = jax.device_put(target.squeeze(), data_sharding)
+            batch = jax.device_put(batch.squeeze(axis=0), data_sharding)
+            target = jax.device_put(target.squeeze(axis=0), data_sharding)
             log_step = (step + 1) % trconf.print_interval == 0
             result = step_fn(m, optimizer, batch, target, return_routing=log_step)
             step += 1  # Python-side counter, no sync

@@ -55,6 +55,7 @@ shell = '''
 set -eu
 : "${TINY_MOE_HF_REPO:?Set run.env.TINY_MOE_HF_REPO to OWNER/NAME}"
 set -- --hf-repo="$TINY_MOE_HF_REPO" --max-cached-shards 3 --log-dir "$REX_ARTIFACTS"
+set -- "$@" --batch-per-device="$TINY_MOE_BATCH_PER_DEVICE"
 # Pass even empty overrides to the CLI so an invalid resume cannot start fresh.
 if [[ ${TINY_MOE_RESUME_HF+set} ]]; then
     set -- "$@" --resume-hf="$TINY_MOE_RESUME_HF"
@@ -70,6 +71,10 @@ if [[ ${TINY_MOE_CHECKPOINT_INTERVAL+set} ]]; then
 fi
 exec "$UV_PROJECT_ENVIRONMENT/bin/python" -u train.py "$@"
 '''
+
+[profiles.train.run.env]
+TINY_MOE_BATCH_PER_DEVICE = "16"
+XLA_CLIENT_MEM_FRACTION = "0.95"
 
 [profiles.train.artifacts]
 include = [

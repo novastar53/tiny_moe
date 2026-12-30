@@ -74,7 +74,9 @@ class CheckpointRecoveryTests(unittest.TestCase):
             sys.modules["huggingface_hub"].hf_hub_download.side_effect = download_shard
             result = runpy.run_path(command[2])
             self.runs.append(result["trconf"])
-            self.assertEqual(api.hf_hub_download.called, "--resume-hf" in command)
+            self.assertEqual(
+                api.hf_hub_download.called, result["args"].resume_hf is not None
+            )
 
     def test_rex_workload_recovers_uploaded_checkpoint_and_continues(self):
         spec = tomllib.loads((ROOT / "remote.toml").read_text())
@@ -121,6 +123,7 @@ class CheckpointRecoveryTests(unittest.TestCase):
             str(ROOT / "train.py"),
             "--hf-repo",
             "owner/model",
+            "--batch-per-device=16",
             "--checkpoint-interval",
             "2",
             "--stop-after-steps",
@@ -129,7 +132,9 @@ class CheckpointRecoveryTests(unittest.TestCase):
         self.train(common, check=True)
         self.assertEqual([int(x.split("/")[-1]) for x in self.uploads], [2, 3])
         source = self.uploads[-1].split("/")[1]
-        self.train([*common, "--resume-hf", source], check=True)
+        self.train([*common, f"--resume-hf={source}"], check=True)
+        for trainer in self.runs:
+            self.assertEqual(trainer.mB, 16 * jax.device_count())
         self.assertEqual([int(x.split("/")[-1]) for x in self.uploads], [2, 3, 4, 6])
 
     def test_failed_or_interrupted_worker_cannot_report_success(self):
