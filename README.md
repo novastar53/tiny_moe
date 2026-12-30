@@ -299,6 +299,60 @@ Use `rex pull tiny-moe-train-001 --json` with the appropriate rex ID to
 retrieve the console logs, metric CSVs and any final loss plot. Checkpoints
 and dataset shards stay out of the pull.
 
+### Short training runs and checkpoint frequency
+
+`--stop-after-steps N` limits the current process to N additional optimizer
+updates, capped at the end of the full training schedule. Warmup and learning
+rates still follow the 100 billion token schedule. ETA uses the current
+process's target. `--checkpoint-interval N` saves at global step multiples
+of N (default 10,000). Both flags take positive integers and can change on
+resume. A final update between scheduled saves gets its own checkpoint.
+
+```bash
+python train.py --stop-after-steps 10 --checkpoint-interval 5
+```
+
+For example, resuming at step 7 with those flags saves at 10, 15 and 17.
+A successful bounded run writes `*_summary.json` with the starting and ending
+optimizer steps, dataset cursors and final checkpoint step. Runs shorter than
+the logging interval may have no loss plot or routing CSV.
+
+The rex `train` profile accepts the same controls. Append either or both
+options to a fresh or resumed launch.
+
+```bash
+--set 'run.env.TINY_MOE_STOP_AFTER_STEPS="10"' \
+--set 'run.env.TINY_MOE_CHECKPOINT_INTERVAL="5"'
+```
+
+### Checkpoint recovery with rex
+
+The `recovery` profile runs three full-model updates on one worker with the
+same GPU requirements and Hugging Face login as the `train` profile. It
+downloads FineWeb data and **writes two real checkpoints** to the specified
+model repository. Allow time and bandwidth for two uploads and one download.
+Use a pushed revision containing [checkpoint_recovery.py](checkpoint_recovery.py).
+
+```bash
+rex start --config remote.toml --profile recovery --host gpu-server \
+    --run-id tiny-moe-recovery-001 --set 'run.env.TINY_MOE_HF_REPO="OWNER/NAME"'
+rex stream tiny-moe-recovery-001
+rex status tiny-moe-recovery-001 --json
+rex pull tiny-moe-recovery-001 --json
+```
+
+The first process trains through step 2 and uploads its scheduled checkpoint.
+A separate process restores that exact step from the Hub using the default
+save interval and runs one more update. It uploads step 3 under a new training
+run name. The workload checks both optimizer steps, checkpoint steps and
+dataset cursor continuity. A failure exits without a passing report.
+
+After completion, check the final snapshot and open
+`artifacts/checkpoint_recovery.json` under the directory returned by rex.
+Verify the rex run ID and `"status": "passed"`. The report identifies both
+Hub runs. To test replacement of the entire worker, use the `train` profile
+on another instance with the same GPU count and `fresh.run_name` as the source.
+
 ### Profiling expert memory and communication
 
 The following commands compare both modes with a small synthetic model,

@@ -62,6 +62,12 @@ fi
 if [[ ${TINY_MOE_RESUME_STEP+set} ]]; then
     set -- "$@" --resume-step="$TINY_MOE_RESUME_STEP"
 fi
+if [[ ${TINY_MOE_STOP_AFTER_STEPS+set} ]]; then
+    set -- "$@" --stop-after-steps="$TINY_MOE_STOP_AFTER_STEPS"
+fi
+if [[ ${TINY_MOE_CHECKPOINT_INTERVAL+set} ]]; then
+    set -- "$@" --checkpoint-interval="$TINY_MOE_CHECKPOINT_INTERVAL"
+fi
 exec "$UV_PROJECT_ENVIRONMENT/bin/python" -u train.py "$@"
 '''
 
@@ -72,4 +78,17 @@ include = [
     "artifacts/*_routing.csv",
     "artifacts/*_timing.csv",
     "artifacts/*_train.png",
+    "artifacts/*_summary.json",
 ]
+
+# Two short training processes on one worker, with a real Hub round trip.
+[profiles.recovery.resources]
+min_vram_gib = 70
+min_ram_gib = 32
+min_disk_gib = 80
+
+[profiles.recovery.run]
+command = ["@python", "-u", "checkpoint_recovery.py", "--output-dir", "@artifacts"]
+
+[profiles.recovery.artifacts]
+include = ["artifacts/checkpoint_recovery.json"]

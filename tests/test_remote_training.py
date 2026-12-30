@@ -101,6 +101,26 @@ class RemoteTrainingTests(unittest.TestCase):
                     staging_dir=self.work / "training_runs",
                 )
 
+    def test_training_limits_are_optional_and_passed_as_separate_values(self):
+        launch = self.launch(TINY_MOE_HF_REPO="owner/model")
+        self.assertNotIn("--stop-after-steps", launch.stdout)
+        self.assertNotIn("--checkpoint-interval", launch.stdout)
+        limited = self.launch(
+            TINY_MOE_HF_REPO="owner/model",
+            TINY_MOE_STOP_AFTER_STEPS="10",
+            TINY_MOE_CHECKPOINT_INTERVAL="5",
+        )
+        args = limited.stdout.split("\0")
+        self.assertIn("--stop-after-steps=10", args)
+        self.assertIn("--checkpoint-interval=5", args)
+        for key in ("TINY_MOE_STOP_AFTER_STEPS", "TINY_MOE_CHECKPOINT_INTERVAL"):
+            for value in ("", "0", "-1", "1.5"):
+                with self.subTest(key=key, value=value), self.assertRaises(
+                    SystemExit
+                ) as error:
+                    self.train(**{key: value})
+                self.assertEqual(error.exception.code, 2)
+
     def test_repo_is_required_before_launch(self):
         for env in ({}, {"TINY_MOE_HF_REPO": ""}):
             with self.subTest(env=env):
@@ -122,7 +142,7 @@ class RemoteTrainingTests(unittest.TestCase):
                 self.train(**env)
             self.assertEqual(error.exception.code, 2)
 
-    def test_pull_only_includes_metrics_and_plot(self):
+    def test_pull_only_includes_metrics_plot_and_summary(self):
         self.assertCountEqual(
             self.profile["artifacts"]["include"],
             [
@@ -131,5 +151,6 @@ class RemoteTrainingTests(unittest.TestCase):
                 "artifacts/*_routing.csv",
                 "artifacts/*_timing.csv",
                 "artifacts/*_train.png",
+                "artifacts/*_summary.json",
             ],
         )

@@ -61,6 +61,16 @@ def _config(model, trainer) -> dict:
     }
 
 
+def _resume_config(config: dict) -> dict:
+    """Save frequency can change without changing any optimizer updates."""
+    trainer = config.get("trainer")
+    if not isinstance(trainer, dict):
+        return config
+    trainer = trainer.copy()
+    trainer.pop("checkpoint_interval", None)
+    return {**config, "trainer": trainer}
+
+
 def _encode_key(x):
     # Orbax 0.11 cannot restore key<fry> via StandardRestore's dtype cast.
     if jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
@@ -216,7 +226,8 @@ def restore_training_with_loaders(
     """Restore arrays and build loaders from the same completed checkpoint."""
     validate_expert_mesh(model.config, mesh)
     with open_checkpoint(directory, step) as (manager, step, metadata):
-        if metadata["config"] != _config(model, trainer):
+        expected = _resume_config(_config(model, trainer))
+        if _resume_config(metadata["config"]) != expected:
             raise ValueError("Checkpoint model or trainer configuration mismatch")
 
         if not all(isinstance(metadata.get(key), dict) for key in ("train", "val")):

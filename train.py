@@ -4,6 +4,7 @@
 # Author: Vikram Pawar (pvikram035 [at] gmail [dot] com)
 
 import argparse
+import json
 import signal
 from contextlib import nullcontext
 from datetime import datetime
@@ -66,6 +67,18 @@ parser.add_argument(
     help="Select a checkpoint for --resume or --resume-hf (default: latest complete)",
 )
 parser.add_argument(
+    "--stop-after-steps",
+    type=int,
+    metavar="N",
+    help="Stop after N additional updates, preserving the full learning-rate schedule",
+)
+parser.add_argument(
+    "--checkpoint-interval",
+    type=int,
+    metavar="N",
+    help="Save at multiples of N global updates (default: 10000)",
+)
+parser.add_argument(
     "--remat-experts",
     action=argparse.BooleanOptionalAction,
     default=Config.default_remat_experts,
@@ -103,6 +116,10 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=1337, help="Model initialization seed")
 args = parser.parse_args()
+if args.stop_after_steps is not None and args.stop_after_steps < 1:
+    parser.error("--stop-after-steps must be a positive integer")
+if args.checkpoint_interval is not None and args.checkpoint_interval < 1:
+    parser.error("--checkpoint-interval must be a positive integer")
 resuming = args.resume is not None or args.resume_hf is not None
 if args.resume_hf is not None and args.hf_repo is None:
     parser.error("--resume-hf requires --hf-repo OWNER/NAME")
@@ -206,6 +223,8 @@ class TrainerConfig:
 
 
 trconf = TrainerConfig()
+if args.checkpoint_interval is not None:
+    trconf.checkpoint_interval = args.checkpoint_interval
 
 
 if resuming:
@@ -354,7 +373,6 @@ with (
             log_dir / f"{run_name}_val.csv",
             ["step", "loss", "logits_loss"],
         )
-    train_logger.info(f"Starting from step: {optimizer.step.value.item()}")
     data_sharding = NamedSharding(
         mesh,
         PartitionSpec(
@@ -371,11 +389,16 @@ with (
     routing_path = log_dir / f"{run_name}_routing.csv"
     step = int(optimizer.step.value)  # Sync once at start
     initial_step = step
+    stop_step = trconf.max_steps
+    if args.stop_after_steps is not None:
+        stop_step = min(stop_step, initial_step + args.stop_after_steps)
+        initial_cursors = {"train": train_dl.cursor(), "val": val_dl.cursor()}
+    train_logger.info(f"Starting from step: {initial_step} | target: {stop_step}")
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     timer = TrainingTimer(initial_step)
     try:
-        while step < trconf.max_steps and not stop_requested():
+        while step < stop_step and not stop_requested():
             batch, target = train_dl()
             batch = jax.device_put(batch.squeeze(), data_sharding)
             target = jax.device_put(target.squeeze(), data_sharding)
@@ -395,9 +418,7 @@ with (
             if stop_requested():
                 break
             if log_step:
-                progress = timer.report(
-                    step, trconf.max_steps, trconf.num_tokens_per_batch
-                )
+                progress = timer.report(step, stop_step, trconf.num_tokens_per_batch)
             with timer.exclude():
                 losses = checked_losses(step, "training", result[:4])
                 if log_step:
@@ -498,8 +519,10 @@ with (
             train_logger.info(f"Saving final training checkpoint at step {step}")
             with timer.measure(step, "checkpoint", record_duration):
                 save_checkpoint()
+        if args.stop_after_steps is not None:
+            checkpoint_step = checkpoints.latest_step()
     finally:
-        if not stop_requested():
+        if train_losses and not stop_requested():
             plt.figure(figsize=(7, 5))
             plt.plot(
                 [x[0] for x in train_losses],
@@ -520,4 +543,18 @@ if stop_requested():
     record_duration(step, "shutdown", perf_counter() - stop_time)
     train_logger.warning(f"Training stopped at step {step}")
 else:
-    train_logger.info("Training completed.")
+    if args.stop_after_steps is not None:
+        # Publish only after all checkpoint writes and uploads have succeeded.
+        summary = {
+            "run_name": run_name,
+            "hf_repo": args.hf_repo,
+            "resume_hf": args.resume_hf,
+            "initial_step": initial_step,
+            "final_step": int(optimizer.step.value),
+            "checkpoint_step": checkpoint_step,
+            "initial_cursors": initial_cursors,
+            "final_cursors": {"train": train_dl.cursor(), "val": val_dl.cursor()},
+        }
+        with (log_dir / f"{run_name}_summary.json").open("x") as stream:
+            json.dump(summary, stream, indent=2)
+    train_logger.info(f"Training completed at step {step}.")
