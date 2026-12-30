@@ -5,7 +5,6 @@
 
 import argparse
 import signal
-import time
 from datetime import datetime
 from pathlib import Path
 from pprint import pformat
@@ -23,6 +22,7 @@ import optax
 from logging_config import setup_logging
 from model_sharding import sharding_summary, validate_expert_mesh
 from config import ABLATIONS, Config
+from training_timing import TrainingTimer
 from training_checkpoint import new_checkpoints, restore_training, save_training
 from dataloader import BlendedCloudDataLoader, DataLoader, HuggingfaceDataLoader
 from utils import (
@@ -234,6 +234,14 @@ def request_stop(signum, frame):
     stop_requested = True
 
 
+timing_path = log_dir / f"{run_name}_timing.csv"
+
+
+def record_duration(step: int, event: str, seconds: float) -> None:
+    train_logger.info(f"{event} | step: {step} | duration: {seconds:.3f}s")
+    append_to_csv(timing_path, [step, event, seconds])
+
+
 checkpoint_dir = output_dir / config.name / "checkpoints" / run_name
 train_logger.info(f"Checkpoint directory: {checkpoint_dir}")
 with (
@@ -242,6 +250,7 @@ with (
     train_dl.prefetch(enabled=not args.no_prefetch),
 ):
     train_losses = []
+    append_to_csv(timing_path, ["step", "event", "duration_seconds"])
     append_to_csv(
         log_dir / f"{run_name}_train.csv",
         [
@@ -255,6 +264,7 @@ with (
             "tokens_processed",
             "tokens_per_sec",
             "elapsed_seconds",
+            "eta_seconds",
         ],
     )
     if trconf.val:
@@ -263,8 +273,6 @@ with (
             ["step", "loss", "logits_loss"],
         )
     train_logger.info(f"Starting from step: {optimizer.step.value.item()}")
-    training_start_time = time.time()
-    start = False
     data_sharding = NamedSharding(
         mesh,
         PartitionSpec(
@@ -283,6 +291,7 @@ with (
     initial_step = step
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
+    timer = TrainingTimer(initial_step)
     try:
         while step < trconf.max_steps and not stop_requested:
             batch, target = train_dl()
@@ -292,95 +301,100 @@ with (
             result = step_fn(m, optimizer, batch, target, return_routing=log_step)
             step += 1  # Python-side counter, no sync
 
+            validate = trconf.val and step % trconf.val_interval == 0
+            checkpoint = step % trconf.checkpoint_interval == 0
+            if not (log_step or validate or checkpoint):
+                continue
+
+            # Finish queued updates before timing validation or checkpoint I/O.
+            jax.block_until_ready((result, optimizer.step.value))
             if log_step:
-                avg_loss, logits_loss, load_balance_loss, z_loss, routing = result
-                # Only sync with device when printing
-                jax.block_until_ready(avg_loss)
-
-                if start is False:
-                    start = time.time()
-                    iter_time = 0
-                    tokens_per_sec = 0
-                else:
-                    total_time = time.time() - start
-                    iter_time = total_time / trconf.print_interval
-                    tokens_per_sec = (
-                        trconf.print_interval * trconf.mB * trconf.T / total_time
+                progress = timer.report(
+                    step, trconf.max_steps, trconf.num_tokens_per_batch
+                )
+            with timer.exclude():
+                if log_step:
+                    avg_loss, logits_loss, load_balance_loss, z_loss, routing = result
+                    iter_time = progress.seconds_per_step
+                    tokens_per_sec = progress.tokens_per_second
+                    tokens_processed = step * trconf.mB * trconf.T
+                    lr = inverse_sqrt_schedule(
+                        step - 1, trconf.max_lr, trconf.warmup_steps
                     )
+                    routing = jax.device_get(routing)
+                    append_routing_metrics(routing_path, step, routing)
+                    avg_loss_val = avg_loss.item()
+                    logits_loss_val = logits_loss.item()
+                    load_balance_loss_val = load_balance_loss.item()
+                    z_loss_val = z_loss.item()
 
-                tokens_processed = step * trconf.mB * trconf.T
-                lr = inverse_sqrt_schedule(step - 1, trconf.max_lr, trconf.warmup_steps)
-                routing = jax.device_get(routing)
-                append_routing_metrics(routing_path, step, routing)
-                avg_loss_val = avg_loss.item()
-                logits_loss_val = logits_loss.item()
-                load_balance_loss_val = load_balance_loss.item()
-                z_loss_val = z_loss.item()
+                    # Calculate elapsed and ETA
+                    elapsed_seconds = progress.elapsed_seconds
+                    elapsed_hours = int(elapsed_seconds // 3600)
+                    elapsed_minutes = int((elapsed_seconds % 3600) // 60)
+                    elapsed_secs = int(elapsed_seconds % 60)
+                    elapsed_str = f"{elapsed_hours}h {elapsed_minutes}m {elapsed_secs}s"
 
-                # Calculate elapsed and ETA
-                elapsed_seconds = time.time() - training_start_time
-                elapsed_hours = int(elapsed_seconds // 3600)
-                elapsed_minutes = int((elapsed_seconds % 3600) // 60)
-                elapsed_secs = int(elapsed_seconds % 60)
-                elapsed_str = f"{elapsed_hours}h {elapsed_minutes}m {elapsed_secs}s"
+                    eta_seconds = progress.eta_seconds
+                    eta_hours = int(eta_seconds // 3600)
+                    eta_minutes = int((eta_seconds % 3600) // 60)
+                    eta_str = f"{eta_hours}h {eta_minutes}m"
 
-                remaining_steps = trconf.max_steps - step
-                eta_seconds = remaining_steps * iter_time
-                eta_hours = int(eta_seconds // 3600)
-                eta_minutes = int((eta_seconds % 3600) // 60)
-                eta_str = f"{eta_hours}h {eta_minutes}m" if iter_time > 0 else "calculating..."
-
-                train_losses.append((step, avg_loss_val))
-                append_to_csv(
-                    log_dir / f"{run_name}_train.csv",
-                    [
-                        step,
-                        lr,
-                        avg_loss_val,
-                        logits_loss_val,
-                        load_balance_loss_val,
-                        z_loss_val,
-                        iter_time * 1000,
-                        tokens_processed,
-                        tokens_per_sec,
-                        elapsed_seconds,
-                    ],
-                )
-                train_logger.info(
-                    f"{step} | lr: {lr:0.4f} | "
-                    f"loss: {avg_loss_val:0.4f} | "
-                    f"logits loss: {logits_loss_val:0.4f} | "
-                    f"load balance loss: {load_balance_loss_val:0.4f} | "
-                    f"z loss: {z_loss_val:0.4f} | "
-                    f"overflow: {routing['overflow'].mean():.2%} | "
-                    f"unrouted: {routing['unrouted'].mean():.2%} | "
-                    f"avg iter time: {iter_time*1000:0.2f}ms | "
-                    f"avg tok/sec: {tokens_per_sec:,.2f} | "
-                    f"tokens processed: {tokens_processed:,} | "
-                    f"elapsed: {elapsed_str} | "
-                    f"ETA: {eta_str}"
-                )
-                start = time.time()
-            if trconf.val and step > 0 and step % trconf.val_interval == 0:
-                train_logger.info(f"Running validation at step {step}...")
-                val_loss, val_logits_loss = run_validation(
-                    m, val_dl, data_sharding, num_batches=trconf.val_batches
-                )
-                train_logger.info(
-                    f"Validation | step: {step} | loss: {val_loss:.4f} | "
-                    f"logits loss: {val_logits_loss:.4f}"
-                )
-                append_to_csv(
-                    log_dir / f"{run_name}_val.csv",
-                    [step, val_loss, val_logits_loss],
-                )
-            if step % trconf.checkpoint_interval == 0:
-                train_logger.info(f"Saving training checkpoint at step {step}")
-                save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
+                    train_losses.append((step, avg_loss_val))
+                    append_to_csv(
+                        log_dir / f"{run_name}_train.csv",
+                        [
+                            step,
+                            lr,
+                            avg_loss_val,
+                            logits_loss_val,
+                            load_balance_loss_val,
+                            z_loss_val,
+                            iter_time * 1000,
+                            tokens_processed,
+                            tokens_per_sec,
+                            elapsed_seconds,
+                            eta_seconds,
+                        ],
+                    )
+                    train_logger.info(
+                        f"{step} | lr: {lr:0.4f} | "
+                        f"loss: {avg_loss_val:0.4f} | "
+                        f"logits loss: {logits_loss_val:0.4f} | "
+                        f"load balance loss: {load_balance_loss_val:0.4f} | "
+                        f"z loss: {z_loss_val:0.4f} | "
+                        f"overflow: {routing['overflow'].mean():.2%} | "
+                        f"unrouted: {routing['unrouted'].mean():.2%} | "
+                        f"avg iter time: {iter_time*1000:0.2f}ms | "
+                        f"avg tok/sec: {tokens_per_sec:,.2f} | "
+                        f"tokens processed: {tokens_processed:,} | "
+                        f"elapsed: {elapsed_str} | "
+                        f"ETA: {eta_str}"
+                    )
+                if validate:
+                    train_logger.info(f"Running validation at step {step}...")
+                    with timer.measure(step, "validation", record_duration):
+                        val_loss, val_logits_loss = run_validation(
+                            m, val_dl, data_sharding, num_batches=trconf.val_batches
+                        )
+                    train_logger.info(
+                        f"Validation | step: {step} | loss: {val_loss:.4f} | "
+                        f"logits loss: {val_logits_loss:.4f}"
+                    )
+                    append_to_csv(
+                        log_dir / f"{run_name}_val.csv",
+                        [step, val_loss, val_logits_loss],
+                    )
+                if checkpoint:
+                    train_logger.info(f"Saving training checkpoint at step {step}")
+                    with timer.measure(step, "checkpoint", record_duration):
+                        save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
 
         if step > initial_step and checkpoints.latest_step() != step:
+            jax.block_until_ready(optimizer.step.value)
             train_logger.info(f"Saving final training checkpoint at step {step}")
-            save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
+            with timer.measure(step, "checkpoint", record_duration):
+                save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)
         if stop_requested:
             train_logger.warning(f"Training stopped at step {step}")
         else:

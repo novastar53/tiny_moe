@@ -87,6 +87,18 @@ python train.py
 Use the same training checkpoint to [evaluate the model](#evaluate-a-checkpoint)
 or [generate text](#generate-text).
 
+### Training time and ETA
+
+In `*_train.csv`, `time` is milliseconds per update and `tokens_per_sec` is
+training throughput over the latest logging interval. Both include batch
+loading and JAX compilation, and exclude logging, validation and checkpoint
+writes. The first interval may be slower while JAX compiles.
+
+`elapsed_seconds` includes all time since the training loop started or resumed.
+`eta_seconds` multiplies the remaining steps by the average wall time per
+completed step in this process. The log and `*_timing.csv` record validation
+and checkpoint durations separately, including the final save.
+
 ### Losses and routing diagnostics
 
 Routing probabilities, router z-loss, and cross-entropy use FP32. Training and
