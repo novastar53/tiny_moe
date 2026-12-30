@@ -102,10 +102,11 @@ def profile(config: Config, mesh: jax.sharding.Mesh, remat: bool, steps: int):
         print(
             f"  compiled temporary buffers: {memory.temp_size_in_bytes / 2**20:.2f} MiB"
         )
+        print(f"  aliased buffers: {memory.alias_size_in_bytes / 2**20:.2f} MiB")
     if steps:
-        # Donated inputs need fresh buffers on each call.
+
         def update():
-            return step_fn(model, opt, x.copy(), y.copy(), return_routing=True)
+            return step_fn(model, opt, x, y, return_routing=True)
 
         jax.block_until_ready(update())
         start = perf_counter()

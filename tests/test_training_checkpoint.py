@@ -83,14 +83,48 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(original.train.cursor(), restored.train.cursor())
         self.assertEqual(original.val.cursor(), restored.val.cursor())
 
+    def test_consecutive_donated_steps_match_undonated_steps(self):
+        reference_step = nnx.jit(
+            step_fn.__wrapped__, static_argnames=("return_routing",)
+        )
+        reference = self.make_run(11)
+        run = self.make_run(11)
+        tokens, targets = Tokens("train")()
+        x = jax.device_put(tokens[0], self.sharding)
+        y = jax.device_put(targets[0], self.sharding)
+
+        for step in range(1, 4):
+            expected = reference_step(
+                reference.model, reference.optimizer, x, y, return_routing=True
+            )
+            params = jax.tree.leaves(nnx.state(run.model, nnx.Param))
+            opt_state = jax.tree.leaves(nnx.state(run.optimizer))
+            actual = step_fn(run.model, run.optimizer, x, y, return_routing=True)
+            for a, b in zip(
+                jax.tree.leaves(expected), jax.tree.leaves(actual), strict=True
+            ):
+                np.testing.assert_array_equal(a, b)
+            self.assertEqual(int(run.optimizer.step.value), step)
+            self.assert_same_state(reference, run)
+            # Which individual buffers XLA reuses is backend-dependent.
+            if jax.default_backend() == "cpu" and not jax.config.jax_disable_jit:
+                self.assertTrue(any(a.is_deleted() for a in params))
+                self.assertTrue(any(a.is_deleted() for a in opt_state))
+        np.testing.assert_array_equal(x, tokens[0])
+        np.testing.assert_array_equal(y, targets[0])
+
     def test_resume(self):
         original = self.make_run(11)
-        self.update(original)
-        # Distinct train/validation offsets catch swapped or duplicated cursors.
-        original.val()
-        original.val()
+        writer = self.make_run(11)
+        for run in (original, writer):
+            self.update(run)
+            # Distinct train/validation offsets catch swapped or duplicated cursors.
+            run.val()
+            run.val()
         with new_checkpoints(self.root) as manager:
-            save_training(manager, *original)
+            save_training(manager, *writer)
+            # Donate the saved buffers again before reading the checkpoint.
+            self.update(writer)
         (self.root / "2.orbax-checkpoint-tmp").mkdir()
         resumed = self.make_run(23)
         step = restore_training(self.root, *resumed, self.mesh)

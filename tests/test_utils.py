@@ -72,9 +72,7 @@ class LossTests(unittest.TestCase):
             np.testing.assert_allclose(
                 compute_val_loss(model, x, y), (loss, ce), rtol=1e-5
             )
-            *losses, stats = step_fn(
-                model, optimizer, x.copy(), y.copy(), return_routing=True
-            )
+            *losses, stats = step_fn(model, optimizer, x, y, return_routing=True)
             np.testing.assert_allclose(losses, (loss, ce, balance, z), rtol=1e-5)
             self.assertEqual(stats["requested"].shape, (2, 8))
             np.testing.assert_array_equal(stats["requested"].sum(axis=1), 128)

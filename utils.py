@@ -237,8 +237,10 @@ def loss_fn(model, x, y, *, return_routing=False):
     return loss, (ce, balance, z_loss, *routing)
 
 
-@nnx.jit(donate_argnums=(2, 3), static_argnames=("return_routing",))
+@nnx.jit(donate_argnums=(0, 1), static_argnames=("return_routing",))
 def step_fn(model: nnx.Module, optimizer: nnx.Optimizer, x, y, *, return_routing=False):
+    """Donate model and optimizer arrays. Read updated values from the NNX objects."""
+
     def objective(m):
         return loss_fn(m, x, y, return_routing=return_routing)
 
