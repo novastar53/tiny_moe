@@ -16,6 +16,7 @@ import numpy as np
 
 from config import Config
 from model_sharding import sharding_summary
+from training_checks import all_finite
 from utils import create_sharded_model, step_fn, training_transform
 
 
@@ -82,7 +83,7 @@ def _run_steps(
             metrics, batch_per_device * config.block_size, mesh
         )
     params = nnx.state(model, nnx.Param)
-    if not _all_finite(params):
+    if not all_finite(params):
         raise FloatingPointError("Non-finite model parameters after update")
     block = model.h[0]
     if not jnp.any(block.attn.wproj.kernel.value) or not jnp.any(
@@ -90,11 +91,6 @@ def _run_steps(
     ):
         raise RuntimeError("Attention or expert output projection did not update")
     return report
-
-
-@jax.jit
-def _all_finite(params: nnx.State) -> jax.Array:
-    return jnp.stack([jnp.isfinite(p).all() for p in jax.tree.leaves(params)]).all()
 
 
 def _summary(

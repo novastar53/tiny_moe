@@ -13,6 +13,7 @@ import orbax.checkpoint as ocp
 
 from config import Config
 from model_sharding import validate_expert_mesh, verify_expert_sharding
+from training_checks import all_finite
 
 
 def new_checkpoints(directory: Path) -> ocp.CheckpointManager:
@@ -63,6 +64,16 @@ def _state(model, optimizer) -> dict:
 
 def save_training(manager, model, optimizer, trainer, train_dl, val_dl) -> None:
     step = int(optimizer.step.value)
+    state = _state(model, optimizer)
+    # Reject invalid snapshots before Orbax can publish them or apply retention.
+    model_ok, optimizer_ok = jax.device_get(
+        (all_finite(state["model"]), all_finite(state["optimizer"]))
+    )
+    if not model_ok:
+        raise FloatingPointError(f"Non-finite model state at step {step}")
+    if not optimizer_ok:
+        raise FloatingPointError(f"Non-finite optimizer state at step {step}")
+
     metadata = {
         "version": 1,
         "config": _config(model, trainer),
@@ -71,7 +82,7 @@ def save_training(manager, model, optimizer, trainer, train_dl, val_dl) -> None:
     }
     if not manager.save(
         step,
-        args=ocp.args.StandardSave(_state(model, optimizer)),
+        args=ocp.args.StandardSave(state),
         custom_metadata=metadata,
     ):
         raise RuntimeError(f"Checkpoint {step} was not saved")

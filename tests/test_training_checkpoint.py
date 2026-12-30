@@ -165,6 +165,46 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             new_checkpoints(self.root)
 
+    def test_nonfinite_saves_preserve_healthy_checkpoints(self):
+        run = self.make_run(11)
+        reference = self.make_run(11)
+        with new_checkpoints(self.root) as manager:
+            for _ in range(2):
+                self.update(run)
+                self.update(reference)
+                save_training(manager, *run)
+
+            # Corrupt only the last expert so the check must cover every shard.
+            with patch.object(manager, "save", wraps=manager.save) as save:
+                for step, component, invalid in (
+                    (3, "model", np.nan),
+                    (4, "optimizer", np.inf),
+                ):
+                    self.update(run)
+                    if component == "model":
+                        variable = run.model.h[0].moe.w_fc
+                    else:
+                        variable = run.optimizer.opt_state[0].mu["h"][0]["moe"]["w_fc"]
+                    healthy = variable.value
+                    variable.value = healthy.at[-1, 0, 0].set(invalid)
+                    with self.assertRaisesRegex(
+                        FloatingPointError,
+                        f"Non-finite {component} state at step {step}",
+                    ):
+                        save_training(manager, *run)
+                    variable.value = healthy
+                    self.assertEqual(sorted(manager.all_steps()), [1, 2])
+                save.assert_not_called()
+
+        resumed = self.make_run(23)
+        self.assertEqual(restore_training(self.root, *resumed, self.mesh), 2)
+        self.assert_same_state(reference, resumed)
+        expected = self.update(reference)
+        actual = self.update(resumed)
+        self.assertTrue(np.isfinite(actual).all())
+        np.testing.assert_array_equal(expected, actual)
+        self.assert_same_state(reference, resumed)
+
     def test_reject_mismatched_configuration(self):
         run = self.make_run(11)
         self.update(run)

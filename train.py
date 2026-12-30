@@ -22,6 +22,7 @@ import optax
 from logging_config import setup_logging
 from model_sharding import sharding_summary, validate_expert_mesh
 from config import ABLATIONS, Config
+from training_checks import checked_losses
 from training_timing import TrainingTimer
 from training_checkpoint import new_checkpoints, restore_training, save_training
 from dataloader import BlendedCloudDataLoader, DataLoader, HuggingfaceDataLoader
@@ -313,20 +314,22 @@ with (
                     step, trconf.max_steps, trconf.num_tokens_per_batch
                 )
             with timer.exclude():
+                losses = checked_losses(step, "training", result[:4])
                 if log_step:
-                    avg_loss, logits_loss, load_balance_loss, z_loss, routing = result
+                    (
+                        avg_loss_val,
+                        logits_loss_val,
+                        load_balance_loss_val,
+                        z_loss_val,
+                    ) = losses
                     iter_time = progress.seconds_per_step
                     tokens_per_sec = progress.tokens_per_second
                     tokens_processed = step * trconf.mB * trconf.T
                     lr = inverse_sqrt_schedule(
                         step - 1, trconf.max_lr, trconf.warmup_steps
                     )
-                    routing = jax.device_get(routing)
+                    routing = jax.device_get(result[4])
                     append_routing_metrics(routing_path, step, routing)
-                    avg_loss_val = avg_loss.item()
-                    logits_loss_val = logits_loss.item()
-                    load_balance_loss_val = load_balance_loss.item()
-                    z_loss_val = z_loss.item()
 
                     # Calculate elapsed and ETA
                     elapsed_seconds = progress.elapsed_seconds
@@ -377,6 +380,7 @@ with (
                         val_loss, val_logits_loss = run_validation(
                             m, val_dl, data_sharding, num_batches=trconf.val_batches
                         )
+                    checked_losses(step, "validation", (val_loss, val_logits_loss))
                     train_logger.info(
                         f"Validation | step: {step} | loss: {val_loss:.4f} | "
                         f"logits loss: {val_logits_loss:.4f}"
@@ -392,6 +396,8 @@ with (
 
         if step > initial_step and checkpoints.latest_step() != step:
             jax.block_until_ready(optimizer.step.value)
+            # A graceful stop or the last update can fall between logging steps.
+            checked_losses(step, "training", result[:4])
             train_logger.info(f"Saving final training checkpoint at step {step}")
             with timer.measure(step, "checkpoint", record_duration):
                 save_training(checkpoints, m, optimizer, trconf, train_dl, val_dl)

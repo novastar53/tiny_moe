@@ -309,6 +309,12 @@ and after a graceful Ctrl+C or SIGTERM. Allow the current step, any scheduled
 validation, and the save to finish. Each run keeps its two newest checkpoints.
 The log prints the checkpoint directory for that run.
 
+Training checks all four losses at logging, validation and checkpoint steps,
+including a final save between log entries. It also checks both validation
+averages after each validation pass. Before each save, the checkpoint writer
+checks the model and optimizer arrays on-device. A NaN or infinity raises
+`FloatingPointError` before the new checkpoint can replace a healthy one.
+
 To resume, pass the run's checkpoint directory, replacing RUN_NAME below
 with the name from the log.
 
